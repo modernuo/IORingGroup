@@ -711,7 +711,10 @@ public sealed partial class IORingBuffer : IDisposable
             throw new InvalidOperationException($"mmap (second) failed: {Marshal.GetLastPInvokeError()}");
         }
 
-        return new IORingBuffer(fd, buffer, physicalSize, isPooled, poolIndex);
+        // Both mappings hold the memory; the descriptor would only cost one fd per buffer
+        LinuxNative.close(fd);
+
+        return new IORingBuffer(nint.Zero, buffer, physicalSize, isPooled, poolIndex);
     }
 
     private static partial class LinuxNative
@@ -822,7 +825,10 @@ public sealed partial class IORingBuffer : IDisposable
             throw new InvalidOperationException($"mmap (second) failed: {Marshal.GetLastPInvokeError()}");
         }
 
-        return new IORingBuffer(fd, buffer, physicalSize, isPooled, poolIndex);
+        // Both mappings hold the memory; the descriptor would only cost one fd per buffer
+        BsdNative.close(fd);
+
+        return new IORingBuffer(nint.Zero, buffer, physicalSize, isPooled, poolIndex);
     }
 
     private static partial class BsdNative
@@ -890,24 +896,12 @@ public sealed partial class IORingBuffer : IDisposable
             {
                 LinuxNative.munmap(_buffer, (nuint)((long)_physicalSize * 2));
             }
-
-            if (_handle != nint.Zero)
-            {
-                LinuxNative.close((int)_handle);
-                _handle = nint.Zero;
-            }
         }
         else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) || RuntimeInformation.IsOSPlatform(OSPlatform.FreeBSD))
         {
             if (_buffer != nint.Zero)
             {
                 BsdNative.munmap(_buffer, (nuint)((long)_physicalSize * 2));
-            }
-
-            if (_handle != nint.Zero)
-            {
-                BsdNative.close((int)_handle);
-                _handle = nint.Zero;
             }
         }
 
