@@ -33,6 +33,38 @@ public class IORingBufferTests
     }
 
     [SkippableFact]
+    public void LiveBuffers_HoldNoFileDescriptor_OnLinux()
+    {
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Linux));
+
+        const int count = 16;
+        var buffers = new IORingBuffer[count];
+        var before = Directory.GetFiles("/proc/self/fd").Length;
+
+        try
+        {
+            for (var i = 0; i < count; i++)
+            {
+                buffers[i] = IORingBuffer.Create(Granularity);
+            }
+
+            Assert.True(Directory.GetFiles("/proc/self/fd").Length - before < count);
+
+            for (var i = 0; i < count; i++)
+            {
+                AssertWrapRoundTrips(buffers[i]);
+            }
+        }
+        finally
+        {
+            for (var i = 0; i < count; i++)
+            {
+                buffers[i]?.Dispose();
+            }
+        }
+    }
+
+    [SkippableFact]
     public void PlaceholderPath_DoubleMapsASinglePage_OnWindows()
     {
         Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Windows));
