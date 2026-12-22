@@ -63,7 +63,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     private readonly ReceiveRequest[]? _receiveRequests;
     private readonly int[]? _registrations; // counts the sockets a slot has had
 
-    // Slots sent to in this submit
+    // Slots sent to in this submit and not committed yet
     private readonly List<int>? _stagedSlots;
 
     // Close is by handle
@@ -202,27 +202,16 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         }
     }
 
-    // End of a submit, so that none of its operations has to wait for a worker. Everything queued per
-    // connection goes out in one commit, so a connection counts once however many sends it has.
+    // End of a submit, so that none of its operations has to wait for a worker. One commit starts everything
+    // still queued for a connection, so it counts once however many sends it has.
     private void SendStaged()
     {
-        if (_stagedSlots == null)
+        if (_stagedSlots == null || _stagedSlots.Count == 0)
         {
             return;
         }
 
-        // Without those committed since, for a close or shutdown
-        var count = 0;
-        for (var i = 0; i < _stagedSlots.Count; i++)
-        {
-            var slot = _stagedSlots[i];
-            if (_staged![slot])
-            {
-                _staged[slot] = false;
-                _stagedSlots[count++] = slot;
-            }
-        }
-
+        var count = _stagedSlots.Count;
         var direct = _directSendBudget > 0
             ? Math.Min(count, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)))
             : 0;
@@ -258,6 +247,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         for (var i = 0; i < count; i++)
         {
             var slot = _stagedSlots![i];
+            _staged![slot] = false;
             _states![slot] = WithWorker; // published with the worker's tail
 
             var worker = _directSendBudget > 0 ? LeastLoaded(load[..workers]) : slot % workers;
@@ -276,7 +266,9 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         var start = Stopwatch.GetTimestamp();
         for (var i = 0; i < count; i++)
         {
-            Commit(HandoffFor(_stagedSlots![first + i]));
+            var slot = _stagedSlots![first + i];
+            _staged![slot] = false;
+            Commit(HandoffFor(slot));
         }
 
         // Too few say little about the cost
@@ -409,6 +401,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         if (_staged![slot])
         {
             _staged[slot] = false;
+            _stagedSlots!.Remove(slot);
             Commit(HandoffFor(slot));
         }
     }

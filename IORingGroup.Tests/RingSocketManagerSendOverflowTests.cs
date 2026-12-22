@@ -133,7 +133,51 @@ public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
         Assert.Equal(sendsTwice ? [1, 2] : new byte[] { 1 }, Receive(clients[0], sendsTwice ? 2 : 1));
 
         _ring.SubmitAndWait(completions);
+        Assert.False(_ring.TryTakeFailedSend(out _, out _));
         _ring.AdvanceCompletionQueue(completions);
+        for (var i = 0; i < count; i++)
+        {
+            _ring.UnregisterSocket(slots[i]);
+            _ring.CloseSocket(handles[i]);
+            clients[i].Close();
+        }
+
+        _ring.UnregisterBuffer(bufferId);
+    }
+
+    [SkippableFact]
+    public void SendAfterAReceiveShutdown_TakesItsNewPlaceInTheQueue()
+    {
+        RequireWorkers(_ring);
+        using var buffer = IORingBuffer.Create(64 * 1024);
+        var bufferId = _ring.RegisterBuffer(buffer);
+
+        const int count = DirectSends + 1;
+        var handles = new nint[count];
+        var clients = new Socket[count];
+        var slots = new int[count];
+        for (var i = 0; i < count; i++)
+        {
+            handles[i] = AcceptRaw(out clients[i]);
+            slots[i] = _ring.RegisterSocket(handles[i]);
+        }
+
+        Rio.PauseSendWorkers();
+        _ring.PrepareSendBuffer(slots[0], bufferId, 0, 1, 1);
+        _ring.PrepareShutdown(handles[0], (int)SocketShutdown.Receive, 2);
+        for (var i = 1; i <= count; i++)
+        {
+            _ring.PrepareSendBuffer(slots[i % count], bufferId, 0, 1, 1);
+        }
+
+        _ring.Submit();
+        var withWorker = Array.FindAll(slots, _ring.IsSendUncommitted);
+        Rio.ResumeSendWorkers();
+        Assert.Equal([slots[1]], withWorker);
+
+        _ring.SubmitAndWait(count + 2);
+        Assert.False(_ring.TryTakeFailedSend(out _, out _));
+        _ring.AdvanceCompletionQueue(count + 2);
         for (var i = 0; i < count; i++)
         {
             _ring.UnregisterSocket(slots[i]);

@@ -73,9 +73,9 @@ public interface IIORingGroup : IDisposable
     bool SendWorkersIdle => true;
 
     /// <summary>
-    /// Takes a connection whose sends a worker could not start. Some may already have completed; the rest
-    /// only do once the caller has closed the socket, or if it sends on the connection again, which may start
-    /// them after all. <see cref="SubmitAndWait"/> returns early while there is one to take.
+    /// Takes a connection whose queued sends could not be started. Some may complete regardless, and another
+    /// send may start the rest after all; closing the socket completes whatever is left.
+    /// <see cref="SubmitAndWait"/> returns early while there is one to take.
     /// </summary>
     bool TryTakeFailedSend(out int connId, out nint socket)
     {

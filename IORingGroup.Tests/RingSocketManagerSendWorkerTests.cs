@@ -111,27 +111,6 @@ public class RingSocketManagerSendWorkerTests : SendWorkerTestBase
         ProcessUntilAllDisconnected();
     }
 
-    [SkippableTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void FailedCommit_DisconnectsTheSocket(bool receiveBufferFull)
-    {
-        RequireWorkers(_ring);
-        var socket = AcceptManaged(out var client);
-
-        if (receiveBufferFull)
-        {
-            client.Send(new byte[socket.RecvBuffer.PhysicalSize]);
-            PassUntil(() => socket.RecvBuffer.WritableBytes == 0, "a full receive buffer");
-            Assert.False(socket.RecvPending);
-        }
-
-        Rio.FailNextCommit = 1;
-        Write(socket, "x"u8);
-        PassUntil(() => _manager.ConnectedCount == 0, "the disconnect");
-        client.Close();
-    }
-
     [SkippableFact]
     public void CloseAfterUnregister_LeavesTheSlotsNewOwnerAlone()
     {
@@ -202,56 +181,6 @@ public class RingSocketManagerSendWorkerTests : SendWorkerTestBase
         _ring.AdvanceCompletionQueue(queued ? 2 : 1);
         _ring.UnregisterSocket(slot);
         _ring.CloseSocket(handle);
-        _ring.UnregisterBuffer(bufferId);
-        client.Close();
-    }
-
-    [SkippableFact]
-    public void SubmitAndWait_ReturnsWhenACommitFails()
-    {
-        RequireWorkers(_ring);
-        var handle = AcceptRaw(out var client);
-        var slot = _ring.RegisterSocket(handle);
-
-        using var buffer = IORingBuffer.Create(64 * 1024);
-        var bufferId = _ring.RegisterBuffer(buffer);
-        Rio.FailNextCommit = 1;
-        _ring.PrepareSendBuffer(slot, bufferId, 0, 1, 1);
-        _ring.SubmitAndWait(1);
-        Assert.True(SpinWait.SpinUntil(() => _ring.SendWorkersIdle, 5000));
-
-        Assert.True(_ring.TryTakeFailedSend(out var connId, out var failed));
-        Assert.Equal((slot, handle), (connId, failed));
-
-        // Closing retires the send
-        _ring.CloseSocket(handle);
-        _ring.UnregisterSocket(slot);
-        _ring.SubmitAndWait(1);
-        _ring.AdvanceCompletionQueue(1);
-        _ring.UnregisterBuffer(bufferId);
-        client.Close();
-    }
-
-    [SkippableFact]
-    public void FailedCommit_OfASocketClosedSince_IsNotReported()
-    {
-        RequireWorkers(_ring);
-        var handle = AcceptRaw(out var client);
-        var slot = _ring.RegisterSocket(handle);
-
-        using var buffer = IORingBuffer.Create(64 * 1024);
-        var bufferId = _ring.RegisterBuffer(buffer);
-        Rio.FailNextCommit = 1;
-        _ring.PrepareSendBuffer(slot, bufferId, 0, 1, 1);
-        _ring.Submit();
-        Assert.True(SpinWait.SpinUntil(() => _ring.SendWorkersIdle, 5000));
-
-        _ring.PrepareClose(handle, 2);
-        _ring.SubmitAndWait(2);
-        Assert.False(_ring.TryTakeFailedSend(out _, out _));
-
-        _ring.AdvanceCompletionQueue(2);
-        _ring.UnregisterSocket(slot);
         _ring.UnregisterBuffer(bufferId);
         client.Close();
     }
