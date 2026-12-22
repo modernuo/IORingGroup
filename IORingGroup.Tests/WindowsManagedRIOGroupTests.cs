@@ -651,4 +651,100 @@ public class WindowsManagedRIOGroupTests
             Skip.If(true, $"Managed RIO not available: {ex.Message}");
         }
     }
+
+    [SkippableFact]
+    public void PeekCompletions_ReturnsEveryReadyCompletion_PastOneDequeueBatch()
+    {
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Windows only");
+
+        // Completions left behind queue ahead of later receives, so a busy ring that returns fewer than
+        // are ready adds latency every pass.
+        const int socketCount = 10;
+        const int sendsPerSocket = WindowsManagedRIOGroup.MaxConfigurableOutstandingSends;
+        const int total = socketCount * sendsPerSocket;
+
+        using var ring = new WindowsManagedRIOGroup(1024, sendsPerSocket);
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(socketCount);
+        var port = ((IPEndPoint)listener.LocalEndPoint!).Port;
+
+        using var sendBuffer = IORingBuffer.Create(64 * 1024);
+        var bufferId = ring.RegisterBuffer(sendBuffer);
+        Assert.True(bufferId >= 0);
+
+        var handles = new List<nint>();
+        var peers = new List<Socket>();
+        var connIds = new List<int>();
+
+        try
+        {
+            for (var i = 0; i < socketCount; i++)
+            {
+                var handle = RIOTestHelpers.CreateRIOClientSocket("127.0.0.1", port, out var addr);
+                Assert.NotEqual(-1, handle);
+                handles.Add(handle);
+                Assert.Equal(0, RIOTestHelpers.Connect(handle, ref addr));
+                peers.Add(listener.Accept());
+
+                var connId = ring.RegisterSocket(handle);
+                Assert.True(connId >= 0);
+                connIds.Add(connId);
+            }
+
+            for (var i = 0; i < total; i++)
+            {
+                ring.PrepareSendBuffer(connIds[i % socketCount], bufferId, 0, 1, (ulong)i);
+            }
+
+            Assert.Equal(total, ring.Submit());
+
+            // Every byte arriving means every send has been carried out
+            var received = new byte[sendsPerSocket];
+            foreach (var peer in peers)
+            {
+                peer.ReceiveTimeout = 5000;
+                for (var read = 0; read < sendsPerSocket;)
+                {
+                    read += peer.Receive(received);
+                }
+            }
+
+            Thread.Sleep(100);
+
+            var completions = new Completion[1024];
+            var count = ring.PeekCompletions(completions);
+            Assert.Equal(total, count);
+
+            // Batches keep completion order: each socket's sends come back oldest first
+            var next = new int[socketCount];
+            for (var i = 0; i < count; i++)
+            {
+                var id = (int)completions[i].UserData;
+                Assert.Equal(1, completions[i].Result);
+                Assert.Equal(next[id % socketCount]++, id / socketCount);
+            }
+
+            ring.AdvanceCompletionQueue(count);
+        }
+        finally
+        {
+            foreach (var connId in connIds)
+            {
+                ring.UnregisterSocket(connId);
+            }
+
+            foreach (var handle in handles)
+            {
+                RIOInterop.closesocket(handle);
+            }
+
+            foreach (var peer in peers)
+            {
+                peer.Dispose();
+            }
+
+            ring.UnregisterBuffer(bufferId);
+        }
+    }
 }
