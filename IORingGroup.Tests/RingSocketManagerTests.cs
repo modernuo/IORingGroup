@@ -10,18 +10,24 @@ namespace IORingGroup.Tests;
 
 public class RingSocketManagerTests : IDisposable
 {
-    private readonly IIORingGroup _ring;
-    private readonly RingSocketManager _manager;
-    private readonly nint _listener;
-    private readonly int _listenerPort;
-    private readonly RingSocketEvent[] _events;
+    protected readonly IIORingGroup _ring;
+    protected readonly RingSocketManager _manager;
+    protected readonly nint _listener;
+    protected readonly int _listenerPort;
+    protected readonly RingSocketEvent[] _events;
 
-    public RingSocketManagerTests()
+    public RingSocketManagerTests() : this(0)
+    {
+    }
+
+    protected RingSocketManagerTests(int sendWorkers)
     {
         // Sized via RequiredRegisteredBuffers since the manager cross-checks it at construction;
         // +1 for the stand-in buffer PostSend_DrainsRetiringBufferBeforeCurrent registers on this ring.
         var registered = RingSocketManager.RequiredRegisteredBuffers(64, 64 * 1024, 64 * 1024, 0) + 1;
-        _ring = System.Network.IORingGroup.Create(queueSize: 256, maxRegisteredBuffers: registered);
+        _ring = System.Network.IORingGroup.Create(
+            queueSize: 256, maxOutstandingSends: sendWorkers > 0 ? 4 : 1, maxRegisteredBuffers: registered, sendWorkers: sendWorkers
+        );
         _manager = new RingSocketManager(_ring, maxSockets: 64, recvBufferSize: 64 * 1024, sendBufferSize: 64 * 1024);
         _events = new RingSocketEvent[64];
 
@@ -31,7 +37,7 @@ public class RingSocketManagerTests : IDisposable
         Assert.NotEqual(-1, _listener);
     }
 
-    public void Dispose()
+    public virtual void Dispose()
     {
         _ring.CloseListener(_listener);
         _manager.Dispose();
@@ -576,7 +582,7 @@ public class RingSocketManagerTests : IDisposable
         Assert.Equal(0, _manager.ConnectedCount);
     }
 
-    private RingSocket AcceptManaged(out Socket client)
+    protected RingSocket AcceptManaged(out Socket client)
     {
         client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         client.Connect(IPAddress.Loopback, _listenerPort);
@@ -591,7 +597,7 @@ public class RingSocketManagerTests : IDisposable
         return socket;
     }
 
-    private static void Write(RingSocket socket, ReadOnlySpan<byte> data)
+    protected static void Write(RingSocket socket, ReadOnlySpan<byte> data)
     {
         data.CopyTo(socket.SendBuffer.GetWriteSpan());
         socket.SendBuffer.CommitWrite(data.Length);
@@ -699,7 +705,7 @@ public class RingSocketManagerTests : IDisposable
         ProcessUntilAllDisconnected();
     }
 
-    private nint AcceptConnection()
+    protected nint AcceptConnection()
     {
         // Post accept and wait for completion
         _ring.PrepareAccept(_listener, 0, 0, IORingUserData.EncodeAccept());
@@ -744,7 +750,7 @@ public class RingSocketManagerTests : IDisposable
         return false;
     }
 
-    private void ProcessUntilAllDisconnected()
+    protected void ProcessUntilAllDisconnected()
     {
         while (_manager.ConnectedCount > 0)
         {
@@ -832,6 +838,9 @@ public class RingSocketManagerTests : IDisposable
 
         Assert.Equal(0, socket.SendsInFlight);
         Assert.Equal(3, socket.SendBuffer.SendableBytes);
+
+        // The send can complete before a worker hands the connection back
+        Assert.True(SpinWait.SpinUntil(() => !_ring.IsSendUncommitted(socket.ConnectionId), 5000));
 
         Write(socket, "ond"u8);
         _manager.ProcessSendQueue();

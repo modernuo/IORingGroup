@@ -99,11 +99,57 @@ public class LinuxEpollGroupTests
         Assert.True(bufferId >= 0);
         ring.UnregisterBuffer(bufferId);
     }
+
     [SkippableFact]
-    public void Accept_CompletesEveryPostedAcceptInOneWait()
+    public void PeekCompletions_WithUnreadOnesFillingTheQueue_KeepsThem()
     {
         Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Linux));
-        using var ring = System.Network.IORingGroup.CreateLinuxEpoll();
+        const int sockets = 5;
+        using var ring = System.Network.IORingGroup.CreateLinuxEpoll(2, sockets); // holds 4 completions
+        using var buffer = IORingBuffer.Create(4096);
+        var bufferId = ring.RegisterBuffer(buffer);
+
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(sockets);
+        var open = new List<Socket>();
+
+        for (var i = 0; i < sockets; i++)
+        {
+            var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            client.Connect(listener.LocalEndPoint!);
+            var server = listener.Accept();
+            server.Blocking = false;
+            open.Add(client);
+            open.Add(server);
+
+            var connId = ring.RegisterSocket(server.Handle);
+            Assert.True(connId >= 0);
+            ring.PrepareRecvBuffer(connId, bufferId, i, 1, (ulong)i);
+            ring.Submit();
+            client.Send(new byte[1]);
+        }
+
+        var completions = new Completion[sockets * 2];
+        for (var i = 0; i < 200 && ring.CompletionQueueCount < sockets; i++)
+        {
+            ring.PeekCompletions(completions);
+            Thread.Sleep(1);
+        }
+
+        var count = ring.PeekCompletions(completions);
+        Assert.Equal([0UL, 1UL, 2UL, 3UL, 4UL], completions[..count].Select(c => c.UserData).Order());
+
+        open.ForEach(s => s.Dispose());
+    }
+
+    [SkippableTheory]
+    [InlineData(2)] // fewer completions than accepts
+    [InlineData(256)]
+    public void Accept_CompletesEveryPostedAcceptInOneWait(int queueSize)
+    {
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Linux));
+        using var ring = System.Network.IORingGroup.CreateLinuxEpoll(queueSize);
         var listener = ring.CreateListener("127.0.0.1", 0, 128);
         Assert.NotEqual(-1, listener);
 

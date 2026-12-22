@@ -55,6 +55,36 @@ public interface IIORingGroup : IDisposable
     bool CloseCancelsPendingIo => false;
 
     /// <summary>
+    /// Threads that hand queued sends to the network stack. 0 means the thread calling
+    /// <see cref="Submit"/> does it.
+    /// </summary>
+    int SendWorkers => 0;
+
+    /// <summary>
+    /// Whether a worker still has to start this connection's last send. Data written meanwhile is better
+    /// left in the buffer, where it joins one larger send.
+    /// </summary>
+    bool IsSendUncommitted(int connId) => false;
+
+    /// <summary>
+    /// Whether the workers have dealt with every send handed to them. One they could not start is then waiting
+    /// in <see cref="TryTakeFailedSend"/>.
+    /// </summary>
+    bool SendWorkersIdle => true;
+
+    /// <summary>
+    /// Takes a connection whose sends a worker could not start. Some may already have completed; the rest
+    /// only do once the caller has closed the socket. <see cref="SubmitAndWait"/> returns early while there is
+    /// one to take.
+    /// </summary>
+    bool TryTakeFailedSend(out int connId, out nint socket)
+    {
+        connId = -1;
+        socket = -1;
+        return false;
+    }
+
+    /// <summary>
     /// Queues a poll operation to monitor a file descriptor for events.
     /// </summary>
     /// <param name="fd">File descriptor or socket handle to poll.</param>
@@ -117,6 +147,10 @@ public interface IIORingGroup : IDisposable
     /// <summary>
     /// Submits queued operations and waits for at least the specified number of completions.
     /// </summary>
+    /// <remarks>
+    /// With <see cref="SendWorkers"/> it returns early, with fewer completions, while a failed send waits in
+    /// <see cref="TryTakeFailedSend"/>.
+    /// </remarks>
     /// <param name="waitNr">Minimum number of completions to wait for.</param>
     /// <returns>Number of operations successfully submitted.</returns>
     int SubmitAndWait(int waitNr);
@@ -216,8 +250,10 @@ public interface IIORingGroup : IDisposable
     /// </summary>
     /// <param name="connId">The connection ID returned by <see cref="RegisterSocket"/>.</param>
     /// <remarks>
-    /// Call this before closing the socket. On Windows RIO, this frees the Request Queue.
-    /// On Linux/Darwin, this is a no-op but should still be called for consistency.
+    /// Call this before closing the socket, which is what frees the request queue on Windows RIO.
+    /// epoll and kqueue forget operations still pending on it, so wait for those first. On RIO they complete
+    /// once the socket is closed; close it right after this, as a send a worker could not start is no longer
+    /// reported.
     /// </remarks>
     void UnregisterSocket(int connId);
 
@@ -242,6 +278,8 @@ public interface IIORingGroup : IDisposable
     /// This is a synchronous call that initiates the TCP shutdown handshake.
     /// Use SHUT_WR (1) to send FIN while still being able to receive data.
     /// Unlike <see cref="PrepareShutdown"/>, this does not go through the ring queue.
+    /// With <see cref="SendWorkers"/>, sends not yet started go out before a write shutdown (1), but a full
+    /// shutdown (2) is an abort and may discard them.
     /// </remarks>
     void Shutdown(nint socket, int how);
 

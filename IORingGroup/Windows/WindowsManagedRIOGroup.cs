@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2025, ModernUO
 
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -12,7 +14,7 @@ namespace System.Network.Windows;
 /// Pure C# Windows RIO (Registered I/O) implementation.
 /// Eliminates the native ioring.dll dependency by calling RIO function pointers directly.
 /// </summary>
-public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
+public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
 {
     // =========================================================================
     // Internal State Structs (NativeMemory-allocated, zero GC pressure)
@@ -166,8 +168,10 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     // Constructor
     // =========================================================================
 
-    public WindowsManagedRIOGroup(int maxConnections, int maxOutstandingSends = 1, int maxRegisteredBuffers = 0)
+    public WindowsManagedRIOGroup(int maxConnections, int maxOutstandingSends = 1, int maxRegisteredBuffers = 0, int sendWorkers = 0)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(sendWorkers);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(sendWorkers, MaxSendWorkers);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConnections, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxOutstandingSends, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maxOutstandingSends, MaxConfigurableOutstandingSends);
@@ -312,6 +316,33 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
         // Step 8: Initialize owned listeners array
         _ownedListenerCapacity = 16;
         _ownedListeners = (OwnedListener*)NativeMemory.AllocZeroed(16, (nuint)sizeof(OwnedListener));
+
+        // Last: a throw above must not leave threads behind
+        if (sendWorkers > 0)
+        {
+            try
+            {
+                _states = new int[maxConnections];
+                _staged = new bool[maxConnections];
+                _receiveRequests = new ReceiveRequest[maxConnections];
+                _stagedSlots = new List<int>(maxConnections);
+                _workerFailures = new ConcurrentQueue<Completion>();
+                _failedCommits = new ConcurrentQueue<Handoff>();
+                _slotsBySocket = new Dictionary<nint, int>(maxConnections);
+                _registrations = new int[maxConnections];
+                _sendWorkers = new SendWorker[sendWorkers];
+
+                for (var i = 0; i < sendWorkers; i++)
+                {
+                    _sendWorkers[i] = new SendWorker(this, i, maxConnections);
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
     }
 
     // Releases ctor-acquired kernel resources on a failed construction step.
@@ -542,6 +573,8 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
             submitted++;
         }
 
+        HandStagedToWorkers();
+
         return submitted;
     }
 
@@ -560,7 +593,14 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
         while (CompletionQueueCount < waitNr)
         {
             DequeueRioCompletions();
+            DrainWorkerFailures();
             ProcessPendingPolls();
+
+            // Its sends only complete once the caller has closed the socket
+            if (HasFailedCommit())
+            {
+                break;
+            }
 
             if (CompletionQueueCount >= waitNr)
             {
@@ -733,6 +773,17 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
         var retries = 0;
         const int maxRetries = 3;
 
+        var sendFlags = _sendWorkers == null ? 0u : RIO_MSG_DEFER;
+
+        if (sqe->Opcode == (byte)IORingOp.Send)
+        {
+            WaitForHandBack(connId);
+        }
+        else if (TryLeaveReceive(connId, in buf, sqe->UserData))
+        {
+            return;
+        }
+
         if (sqe->Opcode == (byte)IORingOp.Recv)
         {
             while (success == 0 && retries < maxRetries)
@@ -760,7 +811,7 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
             while (success == 0 && retries < maxRetries)
             {
                 WSASetLastError(0);
-                success = _rio.RIOSend(conn->RequestQueue, &buf, 1, 0, (void*)sqe->UserData);
+                success = _rio.RIOSend(conn->RequestQueue, &buf, 1, sendFlags, (void*)sqe->UserData);
                 if (success == 0)
                 {
                     var err = WSAGetLastError();
@@ -777,6 +828,12 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
                 }
             }
         }
+
+        if (_sendWorkers != null && sqe->Opcode == (byte)IORingOp.Send)
+        {
+            StageForWorker(connId);
+        }
+
         // Operation pending, completion will come from RIO CQ
     }
 
@@ -800,11 +857,18 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
                 break;
 
             case (byte)IORingOp.Close:
-                var closeRes = closesocket(fd);
-                CompleteOp(sqe->UserData, closeRes == 0 ? 0 : -WSAGetLastError());
+                Reclaim(fd);
+                var closeRes = closesocket(fd) == 0 ? 0 : -WSAGetLastError();
+                if (closeRes == 0)
+                {
+                    TryLeaveClose(fd); // only drops the registration: no worker has it
+                }
+
+                CompleteOp(sqe->UserData, closeRes);
                 break;
 
             case (byte)IORingOp.Shutdown:
+                Reclaim(fd);
                 var shutdownRes = shutdown(fd, (int)sqe->Len);
                 CompleteOp(sqe->UserData, shutdownRes == 0 ? 0 : -WSAGetLastError());
                 break;
@@ -924,6 +988,7 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     {
         // Drain RIO completions + check AcceptEx + process polls
         DequeueRioCompletions();
+        DrainWorkerFailures();
         ProcessPendingPolls();
 
         var available = _cqTail - _cqHead;
@@ -970,7 +1035,7 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
         var slot = -1;
         for (uint i = 0; i < _rioMaxConnections; i++)
         {
-            if (!_connections[i].Active)
+            if (!_connections[i].Active && !IsSendUncommitted((int)i))
             {
                 slot = (int)i;
                 break;
@@ -1000,6 +1065,11 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
 
         conn->Socket = socket;
         conn->Active = true;
+        if (_slotsBySocket != null)
+        {
+            _slotsBySocket[socket] = slot;
+            _registrations![slot]++;
+        }
 
         return slot;
     }
@@ -1018,6 +1088,10 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
         {
             return;
         }
+
+        // The caller may close the socket by other means next. One closed first is already with its worker.
+        Reclaim(conn->Socket);
+        _slotsBySocket?.Remove(conn->Socket);
 
         // RQ is automatically cleaned up when socket closes
         conn->Socket = INVALID_SOCKET;
@@ -1244,7 +1318,10 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     {
         if (socket != INVALID_SOCKET)
         {
-            closesocket(socket);
+            if (!TryLeaveClose(socket))
+            {
+                closesocket(socket);
+            }
         }
     }
 
@@ -1254,6 +1331,12 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     {
         if (socket != INVALID_SOCKET)
         {
+            // A full shutdown is how a connection is aborted, which must not wait for a worker
+            if (how == SD_SEND)
+            {
+                Reclaim(socket);
+            }
+
             shutdown(socket, how);
         }
     }
@@ -1486,6 +1569,9 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
         {
             spinner.SpinOnce();
         }
+
+        // Before anything they could touch is closed or freed
+        StopSendWorkers();
 
         // Cancel pending AcceptEx and cleanup pool
         if (_acceptPool != null)

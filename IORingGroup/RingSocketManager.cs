@@ -727,6 +727,19 @@ public sealed class RingSocketManager : IDisposable
     {
         var eventCount = 0;
 
+        // First, while these connections still hold their slots
+        while (_ring.TryTakeFailedSend(out var connId, out var handle))
+        {
+            foreach (var socket in _sockets)
+            {
+                if (socket != null && socket.ConnectionId == connId && socket.Handle == handle && !socket.HandleClosed)
+                {
+                    DisconnectImmediate(socket);
+                    break;
+                }
+            }
+        }
+
         // Buffers of sockets finalized last pass go back to the pools now, after the consumer has
         // read the events that referenced them.
         ReleaseRetiredBuffers();
@@ -808,12 +821,45 @@ public sealed class RingSocketManager : IDisposable
     }
 
     /// <summary>
+    /// Gets as many queued sends as possible under way, for a caller about to stop processing for a while,
+    /// and waits until the send workers have dealt with theirs. Best effort: whatever the ring has no room
+    /// for, or needs a completion first, goes out on later passes, as does everything on epoll and kqueue,
+    /// which send while processing completions.
+    /// </summary>
+    /// <param name="timeoutMs">Longest time to wait for the workers.</param>
+    public void DrainSendQueue(int timeoutMs)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var spinner = new SpinWait();
+
+        while (true)
+        {
+            ProcessSendQueue();
+            Submit();
+
+            if (_sendQueue.Count == 0 && _ring.SendWorkersIdle ||
+                Stopwatch.GetElapsedTime(start).TotalMilliseconds >= timeoutMs)
+            {
+                return;
+            }
+
+            spinner.SpinOnce(-1);
+        }
+    }
+
+    /// <summary>
     /// Waits for I/O completions or until the specified timeout expires.
     /// Delegates to the underlying ring's platform-native wait mechanism.
     /// </summary>
     /// <param name="timeoutMs">Maximum time to wait in milliseconds.</param>
     public void WaitForCompletion(int timeoutMs)
     {
+        // Still queued here means a worker is behind, and nothing signals when it catches up
+        if (_sendQueue.Count > 0 && _ring.SendWorkers > 0 && timeoutMs != 0)
+        {
+            timeoutMs = 1;
+        }
+
         _ring.WaitForCompletion(timeoutMs);
     }
 
@@ -986,6 +1032,20 @@ public sealed class RingSocketManager : IDisposable
             return;
         }
 
+        // Either buffer: the current one can hold data behind a retiring one that is fully in flight
+        if (socket.SendSource.SendableBytes == 0 && socket.SendBuffer.SendableBytes == 0)
+        {
+            socket.SendBlocked = false;
+            return;
+        }
+
+        // Waits until a worker has started its last send, so a backlog makes sends larger, not more
+        if (_ring.IsSendUncommitted(socket.ConnectionId))
+        {
+            QueueSend(socket);
+            return;
+        }
+
         // The retiring buffer drains before the current one posts
         var sendBuffer = socket.SendSource;
 
@@ -1022,9 +1082,10 @@ public sealed class RingSocketManager : IDisposable
     /// </summary>
     public void ProcessSendQueue()
     {
-        while (_sendQueue.Count > 0)
+        for (var remaining = _sendQueue.Count; remaining > 0; remaining--)
         {
             var socket = _sendQueue.Dequeue();
+
             socket.SendQueued = false;
 
             // Post send even if DisconnectPending - we need to drain the buffer before disconnecting
@@ -1186,7 +1247,9 @@ public sealed class RingSocketManager : IDisposable
         // Continue a flush the outstanding limit or a retiring buffer cut short, or drain a closing socket.
         // Anything else waits for its own flush: posting it here would split one flush into two sends.
         // SendableBytes, not ReadableBytes: the latter now also counts bytes still in flight.
-        if (socket.Connected && (socket.SendBlocked || socket.DisconnectPending) && socket.SendSource.SendableBytes > 0)
+        // One already queued is continued by the queue: posting here would leave that entry to send early
+        // whatever is written next.
+        if (socket.Connected && !socket.SendQueued && (socket.SendBlocked || socket.DisconnectPending) && socket.SendSource.SendableBytes > 0)
         {
             PostSend(socket);
         }
@@ -1679,6 +1742,13 @@ public sealed class RingSocketManager : IDisposable
                 Unregister(socket);
                 _sockets[i] = null;
             }
+        }
+
+        // A worker still holding one of them may yet use its buffers
+        var spinner = new SpinWait();
+        while (!_ring.SendWorkersIdle)
+        {
+            spinner.SpinOnce(-1);
         }
 
         // Dispose buffer pools
