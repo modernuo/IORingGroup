@@ -10,16 +10,16 @@ namespace IORingGroup.Tests;
 /// <summary>Workers that only get the sends the loop has no time for.</summary>
 public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
 {
-    // What the budget allows at the cost assumed before anything was measured
+    // The minimum. At the 16 us assumed before anything is measured, the budget covers one send and a half.
     private const int DirectSends = 4;
-    private const int BudgetUs = 64;
+    private const int BudgetUs = 24;
 
-    public RingSocketManagerSendOverflowTests() : base(BudgetUs)
+    public RingSocketManagerSendOverflowTests() : base(3, BudgetUs)
     {
     }
 
     [SkippableFact]
-    public void SendsWithinTheBudget_StartNoWorker()
+    public void SendsWithinTheBudget_UseNoWorker()
     {
         RequireWorkers(_ring);
         var socket = AcceptManaged(out var client);
@@ -29,15 +29,16 @@ public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
 
         Assert.False(_ring.IsSendUncommitted(socket.ConnectionId));
         Assert.Equal("direct"u8.ToArray(), Receive(client, 6));
-        Assert.Equal(0, Rio.StartedSendWorkers);
+        Assert.Equal(0, Rio.UsedSendWorkers);
 
         client.Close();
         ProcessUntilAllDisconnected();
     }
 
     [SkippableTheory]
-    [InlineData(3, 1)]
-    [InlineData(6, 2)]
+    [InlineData(1, 1)]
+    [InlineData(3, 2)]
+    [InlineData(4, 3)]
     public void SendsBeyondTheBudget_GoToAsManyWorkersAsNeeded_FrontOfTheQueueFirst(int overflow, int workers)
     {
         RequireWorkers(_ring);
@@ -68,7 +69,7 @@ public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
             Assert.Equal([(byte)i], Receive(clients[i], 1));
         }
 
-        Assert.Equal(workers, Rio.StartedSendWorkers);
+        Assert.Equal(workers, Rio.UsedSendWorkers);
 
         Rio.ResumeSendWorkers();
         for (var i = 0; i < overflow; i++)

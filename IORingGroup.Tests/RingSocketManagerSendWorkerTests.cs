@@ -10,7 +10,7 @@ namespace IORingGroup.Tests;
 /// <summary>The hand-off to a send worker and back.</summary>
 public class RingSocketManagerSendWorkerTests : SendWorkerTestBase
 {
-    public RingSocketManagerSendWorkerTests() : base(0)
+    public RingSocketManagerSendWorkerTests() : base(2, 0)
     {
     }
 

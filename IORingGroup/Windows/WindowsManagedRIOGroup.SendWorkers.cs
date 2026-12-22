@@ -86,7 +86,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     // Of the submit under way
     private int _sendsForWorkers;
     private int _directSends;
-    private long _directSendsStart;
+    private long _directSendTicks;
 
     // For tests: the next commit fails
     internal int FailNextCommit;
@@ -152,17 +152,17 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     }
 
     // For tests
-    internal int StartedSendWorkers
+    internal int UsedSendWorkers
     {
         get
         {
-            var started = 0;
+            var used = 0;
             foreach (var worker in _sendWorkers ?? [])
             {
-                started += worker.Started ? 1 : 0;
+                used += worker.Used ? 1 : 0;
             }
 
-            return started;
+            return used;
         }
     }
 
@@ -201,6 +201,12 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     // Decides how many of the sends about to be submitted the workers get
     private void PlanSends(uint count)
     {
+        if (_directSendBudget <= 0)
+        {
+            _sendsForWorkers = int.MaxValue;
+            return;
+        }
+
         var sends = 0;
         for (uint i = 0; i < count; i++)
         {
@@ -210,24 +216,16 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             }
         }
 
-        _directSends = _directSendBudget > 0
-            ? Math.Min(sends, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)))
-            : 0;
-        _sendsForWorkers = sends - _directSends;
-
-        if (_sendsForWorkers == 0 && _directSends > 0)
-        {
-            _directSendsStart = Stopwatch.GetTimestamp();
-        }
+        var direct = Math.Min(sends, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)));
+        _sendsForWorkers = sends - direct;
     }
 
     // Counted whether or not the send succeeded, to keep in step with the plan
     private void WorkerSendQueued()
     {
-        if (--_sendsForWorkers == 0 && _directSends > 0)
+        if (--_sendsForWorkers == 0)
         {
             HandStagedToWorkers();
-            _directSendsStart = Stopwatch.GetTimestamp();
         }
     }
 
@@ -236,11 +234,13 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         // Too few say little about the cost
         if (_directSends >= MinDirectSends)
         {
-            var cost = (double)(Stopwatch.GetTimestamp() - _directSendsStart) / _directSends;
-            _directSendCost += (Math.Max(cost, 1) - _directSendCost) / 16;
+            // Limited, since one preempted send can take a thousand times as long
+            var cost = Math.Clamp((double)_directSendTicks / _directSends, 1, _directSendCost * 4);
+            _directSendCost += (cost - _directSendCost) / 16;
         }
 
         _directSends = 0;
+        _directSendTicks = 0;
     }
 
     private void StageForWorker(int slot)
@@ -261,7 +261,8 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         }
 
         var workers = _sendWorkers!.Length;
-        var share = uint.MaxValue;
+        var left = 0u;
+        var share = 0u;
         if (_directSendBudget > 0)
         {
             var waiting = (uint)_stagedSlots.Count;
@@ -272,8 +273,14 @@ public sealed unsafe partial class WindowsManagedRIOGroup
 
             workers = (int)Math.Clamp(Math.Ceiling(waiting * _directSendCost / _directSendBudget), 1, workers);
 
-            // Backlogs count towards it, so the shares of these workers always hold everything staged
-            share = (waiting + (uint)workers - 1) / (uint)workers;
+            // Shares include what a worker has yet to finish
+            left = (uint)_stagedSlots.Count;
+            for (var i = 0; i < workers; i++)
+            {
+                left += _sendWorkers[i].Backlog;
+            }
+
+            share = Share(0);
         }
 
         var next = 0;
@@ -291,7 +298,8 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             {
                 while (next < workers - 1 && _sendWorkers[next].Backlog >= share)
                 {
-                    next++;
+                    left -= Math.Min(left, Math.Max(share, _sendWorkers[next].Backlog));
+                    share = Share(++next);
                 }
             }
             else
@@ -307,6 +315,14 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         foreach (var worker in _sendWorkers)
         {
             worker.Publish();
+        }
+
+        return;
+
+        uint Share(int worker)
+        {
+            var sharing = (uint)(workers - worker);
+            return (left + sharing - 1) / sharing;
         }
     }
 
@@ -427,7 +443,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         if (Volatile.Read(ref FailNextCommit) != 0 && Interlocked.Exchange(ref FailNextCommit, 0) != 0 ||
             _rio.RIOSend(handoff.RequestQueue, null, 0, RIO_MSG_COMMIT_ONLY, null) == 0)
         {
-            // The queued sends may never start. Only closing the socket retires them, and its owner does that.
+            // The queued sends may never start: a later send would, but the owner closes the socket instead
             _failedCommits!.Enqueue(handoff);
             Wake();
         }
@@ -490,7 +506,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     {
         private readonly WindowsManagedRIOGroup _ring;
         private readonly Thread _thread;
-        private bool _started; // on first use: a loop that keeps up never needs the thread
         private readonly AutoResetEvent _signal = new(false);
         private readonly ManualResetEvent _resume = new(true);
 
@@ -513,9 +528,10 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             _handoffs = new Handoff[BitOperations.RoundUpToPowerOf2((uint)maxConnections + 1)];
             _mask = (uint)_handoffs.Length - 1;
             _thread = new Thread(Run) { IsBackground = true, Name = $"RIO Send Worker {index}" };
+            _thread.Start();
         }
 
-        public bool Started => _started;
+        public bool Used => _added != 0;
 
         // What it was given and has not finished. Owner only.
         public uint Backlog => _added - Volatile.Read(ref _head);
@@ -532,13 +548,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             }
 
             Volatile.Write(ref _tail, _added);
-
-            if (!_started)
-            {
-                _started = true;
-                _thread.Start();
-                return;
-            }
 
             // Pairs with the worker's: one of the two always sees the other's write
             Interlocked.MemoryBarrier();
@@ -574,11 +583,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             _stop = true;
             Resume();
             _signal.Set();
-            if (_started)
-            {
-                _thread.Join();
-            }
-
+            _thread.Join();
             _signal.Dispose();
             _resume.Dispose();
         }

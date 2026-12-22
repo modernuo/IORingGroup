@@ -45,9 +45,9 @@ public static class IORingGroup
     /// </param>
     /// <param name="directSendBudgetUs">
     /// With <paramref name="sendWorkers"/>, about how many microseconds each submit may spend sending on the
-    /// calling thread; the workers get the rest. <paramref name="sendWorkers"/> is then a maximum: only as many
-    /// get work as it takes to finish in about the same time, and a thread only starts once it is needed.
-    /// 0 (default) leaves every send to the workers.
+    /// calling thread, which always takes at least four sends. The workers get the rest, and
+    /// <paramref name="sendWorkers"/> is then a maximum: only as many get work as it takes to finish in about
+    /// the same time, while the others sleep. 0 (default) leaves every send to the workers.
     /// </param>
     /// <returns>Platform-specific IIORingGroup implementation.</returns>
     /// <exception cref="PlatformNotSupportedException">Thrown if the current platform is not supported.</exception>

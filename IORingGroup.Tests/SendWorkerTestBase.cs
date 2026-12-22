@@ -10,7 +10,7 @@ namespace IORingGroup.Tests;
 /// <summary>Runs every manager test again with send workers, plus a stress run.</summary>
 public abstract class SendWorkerTestBase : RingSocketManagerTests
 {
-    protected SendWorkerTestBase(int directSendBudgetUs) : base(2, directSendBudgetUs)
+    protected SendWorkerTestBase(int sendWorkers, int directSendBudgetUs) : base(sendWorkers, directSendBudgetUs)
     {
     }
 

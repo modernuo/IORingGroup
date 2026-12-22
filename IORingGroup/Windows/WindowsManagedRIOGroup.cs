@@ -794,6 +794,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
 
         var forWorker = _sendsForWorkers > 0 && sqe->Opcode == (byte)IORingOp.Send;
         var sendFlags = forWorker ? RIO_MSG_DEFER : 0u;
+        var timed = !forWorker && _directSendBudget > 0;
 
         if (sqe->Opcode == (byte)IORingOp.Send)
         {
@@ -831,7 +832,14 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             while (success == 0 && retries < maxRetries)
             {
                 WSASetLastError(0);
+                var start = timed ? Stopwatch.GetTimestamp() : 0;
                 success = _rio.RIOSend(conn->RequestQueue, &buf, 1, sendFlags, (void*)sqe->UserData);
+                if (timed && success != 0)
+                {
+                    _directSendTicks += Stopwatch.GetTimestamp() - start;
+                    _directSends++;
+                }
+
                 if (success == 0)
                 {
                     var err = WSAGetLastError();
