@@ -256,8 +256,12 @@ public sealed class RingSocket
         // If we have pending sends or unsent data, wait for them to complete first
         if (SendPending || !SendDrained)
         {
-            // Data written but never flushed has no completion on its way to send it
-            QueueSend();
+            // An outstanding send continues the drain when it completes. Without one, nothing would.
+            if (!SendPending)
+            {
+                QueueSend();
+            }
+
             DisconnectPending = true;
             return;
         }

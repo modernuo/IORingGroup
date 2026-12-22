@@ -870,6 +870,32 @@ public class RingSocketManagerTests : IDisposable
     }
 
     [Fact]
+    public void Disconnect_WithASendOutstanding_LeavesTheRestToItsCompletion()
+    {
+        var socket = AcceptManaged(out var client);
+
+        Write(socket, "a"u8);
+        _manager.ProcessSendQueue();
+        "b"u8.CopyTo(socket.SendBuffer.GetWriteSpan());
+        socket.SendBuffer.CommitWrite(1);
+        socket.Disconnect();
+
+        // Queued as well, the completion would leave it to a flush that a blocking caller never reaches
+        Assert.False(socket.SendQueued);
+
+        for (var i = 0; i < 200 && client.Available < 2; i++)
+        {
+            _manager.Submit();
+            _manager.ProcessCompletions(_events);
+            Thread.Sleep(1);
+        }
+
+        Assert.Equal(2, client.Available);
+        client.Close();
+        ProcessUntilAllDisconnected();
+    }
+
+    [Fact]
     public void SendCompletion_ContinuesAFlushThatHitTheOutstandingLimit()
     {
         var socket = AcceptManaged(out var client);
