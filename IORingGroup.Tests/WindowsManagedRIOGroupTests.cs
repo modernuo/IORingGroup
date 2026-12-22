@@ -130,7 +130,7 @@ public class WindowsManagedRIOGroupTests
         {
             var ring = new WindowsManagedRIOGroup(MaxConnections);
             ring.Dispose();
-            ring.Dispose(); // Should not throw
+            ring.Dispose();
         }
         catch (InvalidOperationException ex)
         {
@@ -203,13 +203,11 @@ public class WindowsManagedRIOGroupTests
         {
             using var ring = new WindowsManagedRIOGroup(MaxConnections);
 
-            // Create connected socket pair using RIO-compatible sockets
             using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             listener.Listen(1);
             var endpoint = (IPEndPoint)listener.LocalEndPoint!;
 
-            // Create a client socket with WSA_FLAG_REGISTERED_IO
             var clientSocket = RIOTestHelpers.CreateRIOClientSocket("127.0.0.1", endpoint.Port, out var addr);
             Skip.If(clientSocket == -1, "WSASocketW failed");
 
@@ -270,7 +268,6 @@ public class WindowsManagedRIOGroupTests
                     connIds.Add(connId);
                 }
 
-                // All IDs should be unique
                 Assert.Equal(connIds.Count, connIds.Distinct().Count());
 
                 foreach (var connId in connIds)
@@ -331,7 +328,6 @@ public class WindowsManagedRIOGroupTests
             Assert.True(id2 >= 0);
             Assert.True(id3 >= 0);
 
-            // IDs should be unique
             Assert.NotEqual(id1, id2);
             Assert.NotEqual(id2, id3);
             Assert.NotEqual(id1, id3);
@@ -355,7 +351,6 @@ public class WindowsManagedRIOGroupTests
         {
             using var ring = new WindowsManagedRIOGroup(MaxConnections);
 
-            // Should not throw for invalid IDs
             ring.UnregisterBuffer(-1);
             ring.UnregisterBuffer(100);
             ring.UnregisterBuffer(0);
@@ -375,13 +370,11 @@ public class WindowsManagedRIOGroupTests
         {
             using var ring = new WindowsManagedRIOGroup(MaxConnections);
 
-            // Create a simple server using regular .NET sockets
             using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             listener.Listen(1);
             var endpoint = (IPEndPoint)listener.LocalEndPoint!;
 
-            // Create RIO client socket
             var clientSocket = RIOTestHelpers.CreateRIOClientSocket("127.0.0.1", endpoint.Port, out var addr);
             Skip.If(clientSocket == -1, "WSASocketW failed");
 
@@ -394,7 +387,6 @@ public class WindowsManagedRIOGroupTests
 
             using var serverSide = listener.Accept();
 
-            // Register client socket
             var connId = ring.RegisterSocket(clientSocket);
             if (connId < 0)
             {
@@ -402,7 +394,6 @@ public class WindowsManagedRIOGroupTests
                 Skip.If(true, "RegisterSocket failed");
             }
 
-            // Register recv and send buffers
             using var recvBuffer = IORingBuffer.Create(64 * 1024);
             using var sendBuffer = IORingBuffer.Create(64 * 1024);
 
@@ -410,15 +401,12 @@ public class WindowsManagedRIOGroupTests
             var sendBufId = ring.RegisterBuffer(sendBuffer);
             Skip.If(recvBufId < 0 || sendBufId < 0, "RegisterBuffer failed");
 
-            // Post recv FIRST
             ring.PrepareRecvBuffer(connId, recvBufId, recvBuffer.WriteOffset, BufferSize, 1);
             ring.Submit();
 
-            // Send data from server to our RIO client
             var testData = "Hello Managed RIO!"u8.ToArray();
             serverSide.Send(testData);
 
-            // Wait for recv completion
             Span<Completion> completions = stackalloc Completion[16];
             var count = TestHelpers.WaitForCompletions(ring, completions, 1, 2000);
 
@@ -427,11 +415,9 @@ public class WindowsManagedRIOGroupTests
             ring.AdvanceCompletionQueue(count);
             recvBuffer.CommitWrite(testData.Length);
 
-            // Verify received data
             var receivedData = recvBuffer.GetReadSpan();
             Assert.True(receivedData.Slice(0, testData.Length).SequenceEqual(testData), "Received data mismatch");
 
-            // Echo back: copy to send buffer and send
             var writeSpan = sendBuffer.GetWriteSpan();
             receivedData.Slice(0, testData.Length).CopyTo(writeSpan);
             sendBuffer.CommitWrite(testData.Length);
@@ -446,13 +432,11 @@ public class WindowsManagedRIOGroupTests
             ring.AdvanceCompletionQueue(count);
             sendBuffer.CommitRead(testData.Length);
 
-            // Verify echo on server side
             var echoBuffer = new byte[testData.Length];
             var received = serverSide.Receive(echoBuffer);
             Assert.Equal(testData.Length, received);
             Assert.Equal(testData, echoBuffer);
 
-            // Cleanup
             ring.UnregisterSocket(connId);
             ring.UnregisterBuffer(recvBufId);
             ring.UnregisterBuffer(sendBufId);
@@ -473,24 +457,19 @@ public class WindowsManagedRIOGroupTests
         {
             using var ring = new WindowsManagedRIOGroup(MaxConnections);
 
-            // Create listener using managed ring's CreateListener
             var listener = ring.CreateListener("127.0.0.1", 0, 128);
             Assert.NotEqual(-1, listener);
 
-            // Get the assigned port
             var port = RIOTestHelpers.GetPort(listener);
             Skip.If(port < 0, "getsockname failed");
 
-            // Queue accept
             const ulong acceptUserData = 100;
             ring.PrepareAccept(listener, 0, 0, acceptUserData);
             ring.Submit();
 
-            // Connect a client
             using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client.Connect(new IPEndPoint(IPAddress.Loopback, port));
 
-            // Wait for accept completion
             Span<Completion> completions = stackalloc Completion[16];
             var count = TestHelpers.WaitForCompletions(ring, completions, 1, 5000);
 
@@ -501,39 +480,32 @@ public class WindowsManagedRIOGroupTests
             Assert.True(acceptedSocket > 0, $"Accept returned invalid socket: {acceptedSocket}");
             ring.AdvanceCompletionQueue(count);
 
-            // Configure and register the accepted socket
             ring.ConfigureSocket(acceptedSocket);
             var connId = ring.RegisterSocket(acceptedSocket);
             Assert.True(connId >= 0, $"RegisterSocket failed for accepted socket");
 
-            // Register buffers and do echo
             using var recvBuffer = IORingBuffer.Create(64 * 1024);
             using var sendBuffer = IORingBuffer.Create(64 * 1024);
             var recvBufId = ring.RegisterBuffer(recvBuffer);
             var sendBufId = ring.RegisterBuffer(sendBuffer);
 
-            // Post recv
             ring.PrepareRecvBuffer(connId, recvBufId, recvBuffer.WriteOffset, BufferSize, 1);
             ring.Submit();
 
             Thread.Sleep(10);
 
-            // Client sends data
             var testData = "Hello via managed AcceptEx!"u8.ToArray();
             client.Send(testData);
 
-            // Wait for recv
             count = TestHelpers.WaitForCompletions(ring, completions, 1, 2000);
             Assert.True(count > 0, "No recv completion");
             Assert.Equal(testData.Length, completions[0].Result);
             ring.AdvanceCompletionQueue(count);
             recvBuffer.CommitWrite(testData.Length);
 
-            // Verify received data
             var recvSpan = recvBuffer.GetReadSpan();
             Assert.True(recvSpan.Slice(0, testData.Length).SequenceEqual(testData));
 
-            // Echo back
             var writeSpan = sendBuffer.GetWriteSpan();
             recvSpan.Slice(0, testData.Length).CopyTo(writeSpan);
             sendBuffer.CommitWrite(testData.Length);
@@ -546,13 +518,11 @@ public class WindowsManagedRIOGroupTests
             Assert.True(count > 0, "No send completion");
             ring.AdvanceCompletionQueue(count);
 
-            // Verify echo
             var echoBuf = new byte[testData.Length];
             var received = client.Receive(echoBuf);
             Assert.Equal(testData.Length, received);
             Assert.Equal(testData, echoBuf);
 
-            // Cleanup
             ring.UnregisterSocket(connId);
             ring.UnregisterBuffer(recvBufId);
             ring.UnregisterBuffer(sendBufId);
@@ -644,7 +614,7 @@ public class WindowsManagedRIOGroupTests
         try
         {
             using var ring = new WindowsManagedRIOGroup(MaxConnections);
-            ring.AdvanceCompletionQueue(0); // Should not throw
+            ring.AdvanceCompletionQueue(0);
         }
         catch (InvalidOperationException ex)
         {

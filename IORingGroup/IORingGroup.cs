@@ -43,6 +43,13 @@ public static class IORingGroup
     /// sending. 0 (default) starts none. Windows only; other backends ignore it and report 0 via
     /// <see cref="IIORingGroup.SendWorkers"/>.
     /// </param>
+    /// <param name="directSendBudgetUs">
+    /// With <paramref name="sendWorkers"/>, about how many microseconds a submit may spend sending on the calling
+    /// thread, which always takes at least four connections. The workers get the rest: as few of them as can each
+    /// stay within about the same time, up to <paramref name="sendWorkers"/>. 0 (default) leaves every send to the
+    /// workers. Sends that a close or shutdown in the same submit has to follow go out on the calling thread,
+    /// outside the budget.
+    /// </param>
     /// <returns>Platform-specific IIORingGroup implementation.</returns>
     /// <exception cref="PlatformNotSupportedException">Thrown if the current platform is not supported.</exception>
     public static IIORingGroup Create(
@@ -50,12 +57,13 @@ public static class IORingGroup
         int maxConnections = DefaultMaxConnections,
         int maxOutstandingSends = 1,
         int maxRegisteredBuffers = 0,
-        int sendWorkers = 0
+        int sendWorkers = 0,
+        int directSendBudgetUs = 0
     )
     {
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            return CreateWindowsRing(maxConnections, maxOutstandingSends, maxRegisteredBuffers, sendWorkers);
+            return CreateWindowsRing(maxConnections, maxOutstandingSends, maxRegisteredBuffers, sendWorkers, directSendBudgetUs);
         }
 
         // Other backends ignore maxOutstandingSends and report 1 via MaxOutstandingSendsPerSocket:
@@ -77,8 +85,8 @@ public static class IORingGroup
             $"IORingGroup is not supported on platform: {RuntimeInformation.OSDescription}");
     }
 
-    private static IIORingGroup CreateWindowsRing(int maxConnections, int maxOutstandingSends, int maxRegisteredBuffers, int sendWorkers) =>
-        new Windows.WindowsManagedRIOGroup(maxConnections, maxOutstandingSends, maxRegisteredBuffers, sendWorkers);
+    private static IIORingGroup CreateWindowsRing(int maxConnections, int maxOutstandingSends, int maxRegisteredBuffers, int sendWorkers, int directSendBudgetUs) =>
+        new Windows.WindowsManagedRIOGroup(maxConnections, maxOutstandingSends, maxRegisteredBuffers, sendWorkers, directSendBudgetUs);
 
     private static IIORingGroup CreateLinuxRing(int queueSize, int maxConnections, int maxRegisteredBuffers)
     {

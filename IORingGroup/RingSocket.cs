@@ -241,9 +241,7 @@ public sealed class RingSocket
     /// in-flight or buffered), the disconnect is deferred until all data is sent.
     /// </para>
     /// <para>
-    /// This is critical for zero-copy I/O: if we released buffers while the kernel
-    /// was still reading from them, we'd corrupt data or crash. This method ensures
-    /// we wait for all I/O to complete before releasing resources.
+    /// Buffers stay in use until all I/O has completed, since the kernel reads and writes them directly.
     /// </para>
     /// </remarks>
     public void Disconnect()
@@ -253,10 +251,9 @@ public sealed class RingSocket
             return;
         }
 
-        // If we have pending sends or unsent data, wait for them to complete first
         if (SendPending || !SendDrained)
         {
-            // An outstanding send continues the drain when it completes. Without one, nothing would.
+            // Without an outstanding send, nothing would continue the drain
             if (!SendPending)
             {
                 QueueSend();
@@ -266,7 +263,7 @@ public sealed class RingSocket
             return;
         }
 
-        // If recv is pending, send FIN to notify client and wait for their FIN
+        // Sends our FIN and waits for the client's
         if (RecvPending)
         {
             DisconnectPending = true;
@@ -274,7 +271,6 @@ public sealed class RingSocket
             return;
         }
 
-        // No pending I/O and no unsent data - disconnect immediately
         _manager.DisconnectImmediate(this);
     }
 
@@ -285,7 +281,6 @@ public sealed class RingSocket
     /// <returns>True if disconnect should proceed now.</returns>
     internal bool CheckDisconnect()
     {
-        // Critical for zero-copy I/O safety
         return DisconnectPending && !RecvPending && !SendPending && SendDrained;
     }
 

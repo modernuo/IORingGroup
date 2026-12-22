@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -168,10 +169,11 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
     // Constructor
     // =========================================================================
 
-    public WindowsManagedRIOGroup(int maxConnections, int maxOutstandingSends = 1, int maxRegisteredBuffers = 0, int sendWorkers = 0)
+    public WindowsManagedRIOGroup(int maxConnections, int maxOutstandingSends = 1, int maxRegisteredBuffers = 0, int sendWorkers = 0, int directSendBudgetUs = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(sendWorkers);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(sendWorkers, MaxSendWorkers);
+        ArgumentOutOfRangeException.ThrowIfNegative(directSendBudgetUs);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConnections, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxOutstandingSends, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maxOutstandingSends, MaxConfigurableOutstandingSends);
@@ -193,14 +195,12 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
 
         _outstandingSendsPerSocket = (uint)maxOutstandingSends;
 
-        // Step 1: Initialize WinSock and load RIO function table
         _rio = LoadRIOFunctions();
         if (!_rio.IsValid)
         {
             throw new InvalidOperationException("Failed to load RIO function pointers");
         }
 
-        // Step 2: Compute queue sizes.
         // Not scaled by the outstanding-send limit: these are user-space staging rings drained each
         // loop iteration, and DequeueRioCompletions back-pressures on them. Only the RIO completion
         // queue below must hold everything outstanding, since it corrupts rather than back-pressures.
@@ -213,7 +213,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         _cqMask = queueSize - 1;
         _rioMaxConnections = mc;
 
-        // Step 3: Allocate all NativeMemory blocks
         _sq = (ManagedSqe*)NativeMemory.AllocZeroed(queueSize, (nuint)sizeof(ManagedSqe));
         _cq = (Completion*)NativeMemory.AllocZeroed(queueSize, (nuint)sizeof(Completion));
         _pendingOps = (PendingOp*)NativeMemory.AllocZeroed(queueSize, (nuint)sizeof(PendingOp));
@@ -226,20 +225,17 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         _externalBufferPtrs = (byte**)NativeMemory.AllocZeroed(_maxExternalBuffers, (nuint)sizeof(byte*));
         _externalBufferLens = (uint*)NativeMemory.AllocZeroed(_maxExternalBuffers, sizeof(uint));
 
-        // Step 4: Initialize connections
         for (uint i = 0; i < mc; i++)
         {
             _connections[i].Socket = INVALID_SOCKET;
             _connections[i].RequestQueue = RIO_INVALID_RQ;
         }
 
-        // Step 5: Initialize buffer IDs to invalid
         for (uint i = 0; i < _maxExternalBuffers; i++)
         {
             _externalBufferIds[i] = RIO_INVALID_BUFFERID;
         }
 
-        // Step 6: Create completion notification event and RIO completion queue
         _completionEvent = CreateEventW(null, 1, 0, null); // Manual reset event
         if (_completionEvent == 0)
         {
@@ -290,7 +286,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             throw new InvalidOperationException("Failed to create RIO completion queue");
         }
 
-        // Step 7: Initialize AcceptEx pool
         var acceptPoolSize = mc < 256 ? mc : 256;
         _acceptPoolSize = acceptPoolSize;
         _acceptPool = (AcceptExContext*)NativeMemory.AllocZeroed(acceptPoolSize, (nuint)sizeof(AcceptExContext));
@@ -313,7 +308,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             throw new InvalidOperationException("Failed to create AcceptEx completion event");
         }
 
-        // Step 8: Initialize owned listeners array
         _ownedListenerCapacity = 16;
         _ownedListeners = (OwnedListener*)NativeMemory.AllocZeroed(16, (nuint)sizeof(OwnedListener));
 
@@ -322,8 +316,10 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         {
             try
             {
+                _directSendBudget = directSendBudgetUs * (Stopwatch.Frequency / 1_000_000.0);
+                _directSendCost = InitialDirectSendCostUs * (Stopwatch.Frequency / 1_000_000.0);
                 _states = new int[maxConnections];
-                _staged = new bool[maxConnections];
+                _staged = new int[maxConnections];
                 _receiveRequests = new ReceiveRequest[maxConnections];
                 _stagedSlots = new List<int>(maxConnections);
                 _workerFailures = new ConcurrentQueue<Completion>();
@@ -430,8 +426,8 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         _cqTail++;
     }
 
-    // RIO completions wait in RIO's own queue when this one is full. Accepts, polls and failed submissions
-    // have nowhere else to go, and overwriting an unread completion would lose that operation for good.
+    // Accepts, polls and failed submissions have no other queue to wait in, unlike RIO completions, and
+    // overwriting an unread completion loses it
     private void GrowCompletionQueue()
     {
         var entries = _cqEntries * 2;
@@ -573,7 +569,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             submitted++;
         }
 
-        HandStagedToWorkers();
+        SendStaged();
 
         return submitted;
     }
@@ -596,7 +592,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             DrainWorkerFailures();
             ProcessPendingPolls();
 
-            // Its sends only complete once the caller has closed the socket
+            // Its sends may only complete once the caller has closed the socket
             if (HasFailedCommit())
             {
                 break;
@@ -701,7 +697,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
 
     private void ExecuteOp(ManagedSqe* sqe)
     {
-        // Handle ACCEPT via AcceptEx
         if (sqe->Opcode == (byte)IORingOp.Accept)
         {
             var listenSocket = (nint)sqe->Fd;
@@ -713,7 +708,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return;
         }
 
-        // External buffer operations (flags = 0x81)
         if ((sqe->Flags & 0x81) == 0x81)
         {
             ExecuteExternalBufferOp(sqe);
@@ -727,7 +721,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return;
         }
 
-        // Synchronous operations
         ExecuteLegacyOp(sqe);
     }
 
@@ -754,7 +747,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return;
         }
 
-        // Validate offset + length
         var offset = sqe->Offset;
         if (offset + sqe->Len > _externalBufferLens[extBufId])
         {
@@ -831,10 +823,8 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
 
         if (_sendWorkers != null && sqe->Opcode == (byte)IORingOp.Send)
         {
-            StageForWorker(connId);
+            Stage(connId);
         }
-
-        // Operation pending, completion will come from RIO CQ
     }
 
     private void ExecuteLegacyOp(ManagedSqe* sqe)
@@ -902,12 +892,10 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         const int batchSize = 256;
         var results = stackalloc RIORESULT[batchSize];
 
-        // Every socket's receives and sends share this queue in order, so completions left behind delay
-        // the receives queued after them. Bounded: a pass posts nothing new, and each socket has at most
-        // its reserved operations outstanding.
+        // Completions left behind would delay the receives queued after them. Bounded: a pass posts nothing new, and
+        // each socket has at most its reserved operations outstanding.
         while (true)
         {
-            // Check user-space CQ space (back-pressure)
             var cqSpace = _cqEntries - (_cqTail - _cqHead);
             if (cqSpace == 0)
             {
@@ -986,7 +974,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int PeekCompletions(Span<Completion> completions)
     {
-        // Drain RIO completions + check AcceptEx + process polls
         DequeueRioCompletions();
         DrainWorkerFailures();
         ProcessPendingPolls();
@@ -1022,7 +1009,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return -1;
         }
 
-        // Check if already registered
         for (uint i = 0; i < _rioMaxConnections; i++)
         {
             if (_connections[i].Active && _connections[i].Socket == socket)
@@ -1031,7 +1017,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        // Find free slot
         var slot = -1;
         for (uint i = 0; i < _rioMaxConnections; i++)
         {
@@ -1109,7 +1094,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
     {
         ArgumentNullException.ThrowIfNull(buffer);
 
-        // Find free slot
         var slot = -1;
         for (uint i = 0; i < _maxExternalBuffers; i++)
         {
@@ -1120,7 +1104,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        // Belt to the constructor's braces: never hand out an id the posting sites would narrow
+        // Never hand out an id the posting sites would narrow
         if (slot < 0 || slot > MaxRegisteredBufferCeiling)
         {
             return -1;
@@ -1187,11 +1171,9 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return -1;
         }
 
-        // SO_REUSEADDR
         var opt = 1;
         setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(int));
 
-        // Non-blocking
         var mode = 1u;
         ioctlsocket(listener, FIONBIO, &mode);
 
@@ -1221,7 +1203,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return -1;
         }
 
-        // Track listener
         if (_ownedListenerCount >= _ownedListenerCapacity)
         {
             var newCapacity = _ownedListenerCapacity * 2;
@@ -1248,7 +1229,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return;
         }
 
-        // Cancel pending AcceptEx operations for this listener
         for (uint i = 0; i < _acceptPoolSize; i++)
         {
             var ctx = &_acceptPool[i];
@@ -1273,7 +1253,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        // Remove from owned listeners
         for (uint i = 0; i < _ownedListenerCount; i++)
         {
             if (_ownedListeners[i].Socket == listener)
@@ -1299,15 +1278,12 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return;
         }
 
-        // Non-blocking
         var mode = 1u;
         ioctlsocket(socket, FIONBIO, &mode);
 
-        // TCP_NODELAY
         var opt = 1;
         setsockopt(socket, IPPROTO_TCP_LEVEL, TCP_NODELAY, &opt, sizeof(int));
 
-        // Disable linger
         var lin = new LINGER { l_onoff = 0, l_linger = 0 };
         setsockopt(socket, SOL_SOCKET, SO_LINGER, &lin, sizeof(LINGER));
     }
@@ -1367,7 +1343,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
 
     private bool PostAcceptEx(nint listenSocket, ulong userData)
     {
-        // Load AcceptEx if not already done
         if (_fnAcceptEx == null)
         {
             _fnAcceptEx = LoadAcceptEx(listenSocket);
@@ -1377,7 +1352,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        // Find free slot in accept pool
         var slot = -1;
         for (uint i = 0; i < _acceptPoolSize; i++)
         {
@@ -1421,7 +1395,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             return false;
         }
 
-        // Mark slot as reserved immediately to prevent collision
         _connections[connSlot].Reserved = true;
 
         ctx->ConnSlot = connSlot;
@@ -1435,7 +1408,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         ctx->Overlapped.Internal = STATUS_PENDING;
         ctx->Overlapped.hEvent = _acceptEvent;
 
-        // Post AcceptEx
         uint bytesReceived = 0;
         var result = _fnAcceptEx(
             listenSocket,
@@ -1453,7 +1425,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             var err = WSAGetLastError();
             if (err != ERROR_IO_PENDING)
             {
-                // Real error
                 _connections[connSlot].Reserved = false;
                 closesocket(ctx->AcceptSocket);
                 ctx->AcceptSocket = INVALID_SOCKET;
@@ -1487,11 +1458,9 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
                 continue;
             }
 
-            // Plain memory read of the kernel-written status -- what HasOverlappedIoCompleted
-            // expands to. Replaces a WaitForSingleObject syscall per pending slot.
+            // What HasOverlappedIoCompleted expands to: a plain read of the kernel-written status
             if (ctx->Overlapped.Internal == STATUS_PENDING)
             {
-                // Early exit: if we've checked all pending slots, stop scanning
                 if (++found >= _pendingAcceptCount)
                 {
                     return;
@@ -1503,7 +1472,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             ctx->Pending = false;
             _pendingAcceptCount--;
 
-            // Get result
             uint bytesTransferred = 0;
             var result = GetOverlappedResult(ctx->ListenSocket, &ctx->Overlapped, &bytesTransferred, 0);
 
@@ -1514,22 +1482,19 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
                 setsockopt(ctx->AcceptSocket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
                     &listenSocketCopy, sizeof(nint));
 
-                // Clear reservation (RQ will be created via RegisterSocket)
+                // RegisterSocket creates the request queue
                 var connSlot = ctx->ConnSlot;
                 if (connSlot >= 0 && (uint)connSlot < _rioMaxConnections)
                 {
                     _connections[connSlot].Reserved = false;
                 }
 
-                // Return socket handle as result
                 CompleteOp(ctx->UserData, (int)ctx->AcceptSocket);
 
-                // Reset context for reuse
                 ctx->AcceptSocket = INVALID_SOCKET;
             }
             else
             {
-                // AcceptEx failed
                 var err = Marshal.GetLastPInvokeError();
                 CompleteOp(ctx->UserData, -err);
 
@@ -1573,7 +1538,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         // Before anything they could touch is closed or freed
         StopSendWorkers();
 
-        // Cancel pending AcceptEx and cleanup pool
         if (_acceptPool != null)
         {
             var pendingCancels = false;
@@ -1632,7 +1596,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        // Cleanup owned listeners
         if (_ownedListeners != null)
         {
             for (uint i = 0; i < _ownedListenerCount; i++)
@@ -1646,7 +1609,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             _ownedListeners = null;
         }
 
-        // Cleanup connections
         if (_connections != null)
         {
             for (uint i = 0; i < _rioMaxConnections; i++)
@@ -1659,7 +1621,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        // Close RIO CQ
         if (_rioCq != RIO_INVALID_CQ)
         {
             _rio.RIOCloseCompletionQueue(_rioCq);
@@ -1690,7 +1651,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             CloseHandle(_acceptEvent);
         }
 
-        // Deregister external buffers
         for (uint i = 0; i < _maxExternalBuffers; i++)
         {
             if (_externalBufferIds[i] != RIO_INVALID_BUFFERID)

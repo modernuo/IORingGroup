@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
 using static System.Network.Windows.RIOInterop;
@@ -14,13 +15,13 @@ namespace System.Network.Windows;
 /// nothing, and a worker commits it, which is where TCP does its work.
 /// </summary>
 /// <remarks>
-/// A request queue is not thread safe, so it always has one owner. <see cref="Submit"/> hands each
-/// connection it queued a send for to a worker, which commits and hands it back. Until then the owning
-/// thread leaves the queue alone: a receive or a close it needs meanwhile is left as a request in the
-/// connection's state, and the worker carries it out before handing back. <see cref="RingSocketManager"/>
-/// sends no more to a connection until then; a caller that does so directly waits for the hand-back.
+/// A request queue is not thread safe, so it always has one owner. <see cref="Submit"/> hands connections with
+/// queued sends to the workers, which commit and hand them back. A receive or close wanted meanwhile is left in
+/// the connection's state for the worker. Another send has to wait for the hand-back, which
+/// <see cref="RingSocketManager"/> avoids. Any worker may take any connection.
+/// With a direct send budget the workers get the front of the queue, to start on while the owning thread sends
+/// the rest, and only as many get a share as it takes for each to stay within about the same budget.
 /// Windows may start a deferred send early, so an uncommitted send can already have arrived.
-/// Without workers none of this is allocated.
 /// </remarks>
 public sealed unsafe partial class WindowsManagedRIOGroup
 {
@@ -54,11 +55,11 @@ public sealed unsafe partial class WindowsManagedRIOGroup
 
     // Per connection slot; null without workers
     private readonly int[]? _states;
-    private readonly bool[]? _staged;
+    private readonly int[]? _staged; // its place in _stagedSlots, from 1; 0 when not in there
     private readonly ReceiveRequest[]? _receiveRequests;
     private readonly int[]? _registrations; // counts the sockets a slot has had
 
-    // Slots sent to since the last hand-off
+    // Slots sent to in this submit; -1 for one committed since
     private readonly List<int>? _stagedSlots;
 
     // Close is by handle
@@ -67,6 +68,16 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     // What a worker has to report; only failures, so normally empty
     private readonly ConcurrentQueue<Completion>? _workerFailures;
     private readonly ConcurrentQueue<Handoff>? _failedCommits;
+
+    // A first guess, replaced by measurements
+    private const double InitialDirectSendCostUs = 16;
+
+    // Keeps the measurement alive when sends turn expensive
+    private const int MinDirectSends = 4;
+
+    // In Stopwatch ticks. A budget of 0 leaves every send to the workers.
+    private readonly double _directSendBudget;
+    private double _directSendCost;
 
     // For tests: the next commit fails
     internal int FailNextCommit;
@@ -131,6 +142,21 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         return false;
     }
 
+    // For tests
+    internal int UsedSendWorkers
+    {
+        get
+        {
+            var used = 0;
+            foreach (var worker in _sendWorkers ?? [])
+            {
+                used += worker.Used ? 1 : 0;
+            }
+
+            return used;
+        }
+    }
+
     // For tests: holds connections with their workers
     internal void PauseSendWorkers()
     {
@@ -163,41 +189,112 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         }
     }
 
-    private void StageForWorker(int slot)
+    private void Stage(int slot)
     {
-        if (!_staged![slot])
+        if (_staged![slot] == 0)
         {
-            _staged[slot] = true;
             _stagedSlots!.Add(slot);
+            _staged[slot] = _stagedSlots.Count;
         }
     }
 
-    // End of a submit: everything queued per connection goes out in one commit
-    private void HandStagedToWorkers()
+    // End of a submit, so that none of its operations has to wait for a worker. One commit starts everything
+    // still queued for a connection, so it counts once however many sends it has.
+    private void SendStaged()
     {
         if (_stagedSlots == null || _stagedSlots.Count == 0)
         {
             return;
         }
 
-        foreach (var slot in _stagedSlots)
-        {
-            if (!_staged![slot])
-            {
-                continue; // committed since, for a close or shutdown
-            }
+        _stagedSlots.RemoveAll(static slot => slot < 0);
 
-            _staged[slot] = false;
-            _states![slot] = WithWorker; // published with the worker's tail
-            _sendWorkers![slot % _sendWorkers.Length].Add(HandoffFor(slot));
+        var count = _stagedSlots.Count;
+        var direct = _directSendBudget > 0
+            ? Math.Min(count, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)))
+            : 0;
+
+        if (count > direct)
+        {
+            HandToWorkers(count - direct);
+        }
+
+        if (direct > 0)
+        {
+            SendDirectly(count - direct, direct);
         }
 
         _stagedSlots.Clear();
+    }
 
-        foreach (var worker in _sendWorkers!)
+    private void HandToWorkers(int count)
+    {
+        var workers = _sendWorkers!.Length;
+        Span<uint> load = stackalloc uint[MaxSendWorkers];
+        if (_directSendBudget > 0)
+        {
+            var waiting = (uint)count;
+            for (var i = 0; i < workers; i++)
+            {
+                waiting += load[i] = _sendWorkers[i].Backlog;
+            }
+
+            workers = (int)Math.Clamp(Math.Ceiling(waiting * _directSendCost / _directSendBudget), 1, workers);
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            var slot = _stagedSlots![i];
+            _staged![slot] = 0;
+            _states![slot] = WithWorker; // published with the worker's tail
+
+            var worker = slot % workers;
+            if (_directSendBudget > 0)
+            {
+                worker = LeastLoaded(load[..workers]);
+                load[worker]++;
+            }
+
+            _sendWorkers[worker].Add(HandoffFor(slot));
+        }
+
+        foreach (var worker in _sendWorkers)
         {
             worker.Publish();
         }
+    }
+
+    private void SendDirectly(int first, int count)
+    {
+        var start = Stopwatch.GetTimestamp();
+        for (var i = 0; i < count; i++)
+        {
+            var slot = _stagedSlots![first + i];
+            _staged![slot] = 0;
+            Commit(HandoffFor(slot));
+        }
+
+        // Too few say little about the cost
+        if (count >= MinDirectSends)
+        {
+            // Limited, since one preempted send can take a thousand times as long
+            var cost = Math.Clamp((double)(Stopwatch.GetTimestamp() - start) / count, 1, _directSendCost * 4);
+            _directSendCost += (cost - _directSendCost) / 16;
+        }
+    }
+
+    private static int LeastLoaded(ReadOnlySpan<uint> load)
+    {
+        var least = 0;
+        for (var i = 1; i < load.Length; i++)
+        {
+            if (load[i] < load[least])
+            {
+                least = i;
+            }
+        }
+
+        return least;
     }
 
     private Handoff HandoffFor(int slot) => new()
@@ -250,7 +347,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         return TryRequest(slot, ReceiveWanted);
     }
 
-    // RingSocketManager never sends to a connection a worker holds; this covers direct users of the ring
+    // Only for direct users of the ring: RingSocketManager never sends to a connection a worker holds
     private void WaitForHandBack(int slot)
     {
         var spinner = new SpinWait();
@@ -304,9 +401,10 @@ public sealed unsafe partial class WindowsManagedRIOGroup
 
     private void CommitStaged(int slot)
     {
-        if (_staged![slot])
+        if (_staged![slot] != 0)
         {
-            _staged[slot] = false;
+            _stagedSlots![_staged[slot] - 1] = -1;
+            _staged[slot] = 0;
             Commit(HandoffFor(slot));
         }
     }
@@ -317,7 +415,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         if (Volatile.Read(ref FailNextCommit) != 0 && Interlocked.Exchange(ref FailNextCommit, 0) != 0 ||
             _rio.RIOSend(handoff.RequestQueue, null, 0, RIO_MSG_COMMIT_ONLY, null) == 0)
         {
-            // The queued sends may never start. Only closing the socket retires them, and its owner does that.
+            // The queued sends may never start, unless the owner sends again instead of closing the socket
             _failedCommits!.Enqueue(handoff);
             Wake();
         }
@@ -404,6 +502,11 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             _thread = new Thread(Run) { IsBackground = true, Name = $"RIO Send Worker {index}" };
             _thread.Start();
         }
+
+        public bool Used => _added != 0;
+
+        // Given to it and not finished. Owner only.
+        public uint Backlog => _added - Volatile.Read(ref _head);
 
         public bool IsIdle => Volatile.Read(ref _head) == _tail;
 

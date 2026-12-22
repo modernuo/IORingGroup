@@ -73,9 +73,9 @@ public interface IIORingGroup : IDisposable
     bool SendWorkersIdle => true;
 
     /// <summary>
-    /// Takes a connection whose sends a worker could not start. Some may already have completed; the rest
-    /// only do once the caller has closed the socket. <see cref="SubmitAndWait"/> returns early while there is
-    /// one to take.
+    /// Takes a connection whose queued sends could not be started. Some may complete regardless, and another
+    /// send may start the rest after all; closing the socket completes whatever is left.
+    /// <see cref="SubmitAndWait"/> returns early while there is one to take.
     /// </summary>
     bool TryTakeFailedSend(out int connId, out nint socket)
     {
@@ -250,10 +250,9 @@ public interface IIORingGroup : IDisposable
     /// </summary>
     /// <param name="connId">The connection ID returned by <see cref="RegisterSocket"/>.</param>
     /// <remarks>
-    /// Call this before closing the socket, which is what frees the request queue on Windows RIO.
-    /// epoll and kqueue forget operations still pending on it, so wait for those first. On RIO they complete
-    /// once the socket is closed; close it right after this, as a send a worker could not start is no longer
-    /// reported.
+    /// Call this before closing the socket, which is what frees the request queue on Windows RIO, and close it right
+    /// after: a send a worker could not start is no longer reported. epoll and kqueue forget operations still
+    /// pending, so wait for those first; on RIO they complete once the socket is closed.
     /// </remarks>
     void UnregisterSocket(int connId);
 
