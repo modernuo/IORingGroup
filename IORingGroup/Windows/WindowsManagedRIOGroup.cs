@@ -94,9 +94,9 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
 
     // Queue configuration
     private readonly uint _sqEntries;
-    private readonly uint _cqEntries;
+    private uint _cqEntries;
     private readonly uint _sqMask;
-    private readonly uint _cqMask;
+    private uint _cqMask;
 
     // Submission queue (user-space)
     private readonly ManagedSqe* _sq;
@@ -104,7 +104,7 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     private uint _sqTail;
 
     // Completion queue (user-space, stores Completion directly)
-    private readonly Completion* _cq;
+    private Completion* _cq;
     private uint _cqHead;
     private uint _cqTail;
 
@@ -390,8 +390,31 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void CompleteOp(ulong userData, int result, CompletionFlags flags = CompletionFlags.None)
     {
+        if (_cqTail - _cqHead >= _cqEntries)
+        {
+            GrowCompletionQueue();
+        }
+
         _cq[_cqTail & _cqMask] = new Completion(userData, result, flags);
         _cqTail++;
+    }
+
+    // RIO completions wait in RIO's own queue when this one is full. Accepts, polls and failed submissions
+    // have nowhere else to go, and overwriting an unread completion would lose that operation for good.
+    private void GrowCompletionQueue()
+    {
+        var entries = _cqEntries * 2;
+        var queue = (Completion*)NativeMemory.Alloc(entries, (nuint)sizeof(Completion));
+
+        for (var i = _cqHead; i != _cqTail; i++)
+        {
+            queue[i & (entries - 1)] = _cq[i & _cqMask];
+        }
+
+        NativeMemory.Free(_cq);
+        _cq = queue;
+        _cqEntries = entries;
+        _cqMask = entries - 1;
     }
 
     // =========================================================================
@@ -527,6 +550,12 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     public int SubmitAndWait(int waitNr)
     {
         var submitted = Submit();
+
+        // RIO completions are only taken while there is room
+        while (_cqEntries < waitNr)
+        {
+            GrowCompletionQueue();
+        }
 
         while (CompletionQueueCount < waitNr)
         {
