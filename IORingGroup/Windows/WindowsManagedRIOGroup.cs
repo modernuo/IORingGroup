@@ -806,30 +806,42 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
             return;
         }
 
-        // Check user-space CQ space (back-pressure)
-        var cqSpace = _cqEntries - (_cqTail - _cqHead);
-        if (cqSpace == 0)
+        const int batchSize = 256;
+        var results = stackalloc RIORESULT[batchSize];
+
+        // Every socket's receives and sends share this queue in order, so completions left behind delay
+        // the receives queued after them. Bounded: a pass posts nothing new, and each socket has at most
+        // its reserved operations outstanding.
+        while (true)
         {
-            return;
-        }
+            // Check user-space CQ space (back-pressure)
+            var cqSpace = _cqEntries - (_cqTail - _cqHead);
+            if (cqSpace == 0)
+            {
+                return;
+            }
 
-        var maxDequeue = cqSpace < 256 ? cqSpace : 256;
+            var maxDequeue = cqSpace < batchSize ? cqSpace : batchSize;
+            var count = _rio.RIODequeueCompletion(_rioCq, results, maxDequeue);
 
-        var results = stackalloc RIORESULT[256];
-        var count = _rio.RIODequeueCompletion(_rioCq, results, maxDequeue);
+            if (count == RIO_CORRUPT_CQ)
+            {
+                return;
+            }
 
-        if (count == RIO_CORRUPT_CQ)
-        {
-            return;
-        }
+            for (uint i = 0; i < count; i++)
+            {
+                var userData = (ulong)results[i].RequestContext;
+                var res = results[i].Status == 0
+                    ? (int)results[i].BytesTransferred
+                    : -results[i].Status;
+                CompleteOp(userData, res);
+            }
 
-        for (uint i = 0; i < count; i++)
-        {
-            var userData = (ulong)results[i].RequestContext;
-            var res = results[i].Status == 0
-                ? (int)results[i].BytesTransferred
-                : -results[i].Status;
-            CompleteOp(userData, res);
+            if (count < maxDequeue)
+            {
+                return;
+            }
         }
     }
 
