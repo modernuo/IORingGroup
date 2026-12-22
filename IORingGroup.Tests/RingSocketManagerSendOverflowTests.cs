@@ -85,6 +85,39 @@ public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
         ProcessUntilAllDisconnected();
     }
 
+    [SkippableFact]
+    public void SendsStillWaiting_BringInAnotherWorker()
+    {
+        RequireWorkers(_ring);
+        const int perPass = DirectSends + 1;
+        var sockets = new RingSocket[perPass * 2];
+        var clients = new Socket[perPass * 2];
+        for (var i = 0; i < sockets.Length; i++)
+        {
+            sockets[i] = AcceptAmongOthers(out clients[i]);
+        }
+
+        Rio.PauseSendWorkers();
+        for (var i = 0; i < sockets.Length; i++)
+        {
+            Write(sockets[i], [(byte)i]);
+            if (i % perPass == perPass - 1)
+            {
+                Pass();
+                Assert.Equal((i + 1) / perPass, Rio.UsedSendWorkers);
+            }
+        }
+
+        Rio.ResumeSendWorkers();
+        for (var i = 0; i < sockets.Length; i++)
+        {
+            Assert.Equal([(byte)i], Receive(clients[i], 1));
+            clients[i].Close();
+        }
+
+        ProcessUntilAllDisconnected();
+    }
+
     [SkippableTheory]
     [InlineData(null)]
     [InlineData(SocketShutdown.Receive)]
