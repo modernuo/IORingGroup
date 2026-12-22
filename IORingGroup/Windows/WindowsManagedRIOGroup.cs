@@ -551,6 +551,12 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
     {
         var submitted = Submit();
 
+        // RIO completions are only taken while there is room
+        while (_cqEntries < waitNr)
+        {
+            GrowCompletionQueue();
+        }
+
         while (CompletionQueueCount < waitNr)
         {
             DequeueRioCompletions();

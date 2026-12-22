@@ -851,6 +851,16 @@ public class WindowsManagedRIOGroupTests
 
             Assert.Equal(total + 1, seen.Count);
             Assert.Contains(failedId, seen);
+
+            // More than the queue holds, in one wait
+            for (var i = 0; i < total; i++)
+            {
+                ring.PrepareSendBuffer(connIds[i % socketCount], bufferId, 0, 1, (ulong)i);
+                ring.Submit();
+            }
+
+            ring.SubmitAndWait(total);
+            Assert.True(ring.CompletionQueueCount >= total);
         }
         finally
         {
