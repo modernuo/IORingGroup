@@ -996,7 +996,7 @@ public sealed class RingSocketManager : IDisposable
             var sendLength = sendBuffer.SendableBytes;
             if (sendLength == 0)
             {
-                return;
+                break;
             }
 
             _ring.PrepareSendBuffer(
@@ -1010,6 +1010,9 @@ public sealed class RingSocketManager : IDisposable
             sendBuffer.CommitSend(sendLength);
             socket.PushInFlight(sendLength, sendBuffer);
         }
+
+        // Flushed but not postable yet; the next send completion continues it
+        socket.SendBlocked = sendBuffer.SendableBytes > 0 || socket.SendBuffer.SendableBytes > 0;
     }
 
     /// <summary>
@@ -1180,9 +1183,10 @@ public sealed class RingSocketManager : IDisposable
         buffer.CommitRead(result);
         RetireIfDrained(socket, buffer);
 
-        // Continue sending if more data (even if DisconnectPending - drain the buffer).
+        // Continue a flush the outstanding limit or a retiring buffer cut short, or drain a closing socket.
+        // Anything else waits for its own flush: posting it here would split one flush into two sends.
         // SendableBytes, not ReadableBytes: the latter now also counts bytes still in flight.
-        if (socket.Connected && socket.SendSource.SendableBytes > 0)
+        if (socket.Connected && (socket.SendBlocked || socket.DisconnectPending) && socket.SendSource.SendableBytes > 0)
         {
             PostSend(socket);
         }
