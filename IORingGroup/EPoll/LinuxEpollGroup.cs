@@ -53,10 +53,10 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     private readonly HashSet<int> _acceptsSubmitted = new();
 
     // User-space completion queue (ring buffer)
-    private readonly Completion[] _cqEntries;  // size = queueSize * 2
+    private Completion[] _cqEntries;  // size = queueSize * 2
     private int _cqHead;
     private int _cqTail;
-    private readonly int _cqMask;             // queueSize * 2 - 1
+    private int _cqMask;             // queueSize * 2 - 1
 
     // epoll_wait event buffer (raw bytes for arch-specific struct)
     private readonly byte[] _eventBuffer;
@@ -728,8 +728,7 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     /// </summary>
     private void ExecuteAccepts(AcceptQueue queue)
     {
-        // The completion ring does not check for overflow.
-        while (queue.Count > 0 && CompletionQueueCount < _cqEntries.Length)
+        while (queue.Count > 0)
         {
             ref var op = ref queue.Peek();
             var addrLen = op.Addr2 != 0 ? (int*)op.Addr2 : null;
@@ -911,9 +910,27 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
         AddCompletion(op.UserData, error == 0 ? 0 : -error);
     }
 
+    // The operation has already run, so its completion cannot be refused, and overwriting an unread one loses it
+    private void GrowCompletionQueue()
+    {
+        var entries = new Completion[_cqEntries.Length * 2];
+        for (var i = _cqHead; i != _cqTail; i++)
+        {
+            entries[i & (entries.Length - 1)] = _cqEntries[i & _cqMask];
+        }
+
+        _cqEntries = entries;
+        _cqMask = entries.Length - 1;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddCompletion(ulong userData, int result)
     {
+        if (CompletionQueueCount == _cqEntries.Length)
+        {
+            GrowCompletionQueue();
+        }
+
         var cqIndex = _cqTail & _cqMask;
         _cqEntries[cqIndex] = new Completion(userData, result);
         _cqTail++;

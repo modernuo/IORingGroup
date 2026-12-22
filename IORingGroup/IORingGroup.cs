@@ -38,18 +38,24 @@ public static class IORingGroup
     /// A manager configured with initial pools needs the same overload, with the initial sizes
     /// passed, since this default covers only the base pools.
     /// </param>
+    /// <param name="sendWorkers">
+    /// Threads that hand queued sends to the network stack, for loops that spend most of their time
+    /// sending. 0 (default) starts none. Windows only; other backends ignore it and report 0 via
+    /// <see cref="IIORingGroup.SendWorkers"/>.
+    /// </param>
     /// <returns>Platform-specific IIORingGroup implementation.</returns>
     /// <exception cref="PlatformNotSupportedException">Thrown if the current platform is not supported.</exception>
     public static IIORingGroup Create(
         int queueSize = DefaultQueueSize,
         int maxConnections = DefaultMaxConnections,
         int maxOutstandingSends = 1,
-        int maxRegisteredBuffers = 0
+        int maxRegisteredBuffers = 0,
+        int sendWorkers = 0
     )
     {
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            return CreateWindowsRing(maxConnections, maxOutstandingSends, maxRegisteredBuffers);
+            return CreateWindowsRing(maxConnections, maxOutstandingSends, maxRegisteredBuffers, sendWorkers);
         }
 
         // Other backends ignore maxOutstandingSends and report 1 via MaxOutstandingSendsPerSocket:
@@ -71,8 +77,8 @@ public static class IORingGroup
             $"IORingGroup is not supported on platform: {RuntimeInformation.OSDescription}");
     }
 
-    private static IIORingGroup CreateWindowsRing(int maxConnections, int maxOutstandingSends, int maxRegisteredBuffers) =>
-        new Windows.WindowsManagedRIOGroup(maxConnections, maxOutstandingSends, maxRegisteredBuffers);
+    private static IIORingGroup CreateWindowsRing(int maxConnections, int maxOutstandingSends, int maxRegisteredBuffers, int sendWorkers) =>
+        new Windows.WindowsManagedRIOGroup(maxConnections, maxOutstandingSends, maxRegisteredBuffers, sendWorkers);
 
     private static IIORingGroup CreateLinuxRing(int queueSize, int maxConnections, int maxRegisteredBuffers)
     {

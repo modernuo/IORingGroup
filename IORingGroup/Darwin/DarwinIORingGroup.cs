@@ -53,10 +53,10 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     private int _dirtyCount;
 
     // Completion queue (user-space ring buffer)
-    private readonly Completion[] _cqEntries;
+    private Completion[] _cqEntries;
     private int _cqHead;
     private int _cqTail;
-    private readonly int _cqMask;
+    private int _cqMask;
 
     // kevent arrays for batch operations
     private readonly kevent[] _changeList;
@@ -716,9 +716,27 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
         };
     }
 
+    // The operation has already run, so its completion cannot be refused, and overwriting an unread one loses it
+    private void GrowCompletionQueue()
+    {
+        var entries = new Completion[_cqEntries.Length * 2];
+        for (var i = _cqHead; i != _cqTail; i++)
+        {
+            entries[i & (entries.Length - 1)] = _cqEntries[i & _cqMask];
+        }
+
+        _cqEntries = entries;
+        _cqMask = entries.Length - 1;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddCompletion(ulong userData, int result)
     {
+        if (CompletionQueueCount == _cqEntries.Length)
+        {
+            GrowCompletionQueue();
+        }
+
         var cqIndex = _cqTail & _cqMask;
         _cqEntries[cqIndex] = new Completion(userData, result);
         _cqTail++;
