@@ -138,6 +138,12 @@ public sealed class RingSocket
     internal bool SendQueued { get; set; }
 
     /// <summary>
+    /// Gets whether a flush left data behind because the outstanding limit was reached or a retiring
+    /// buffer had to drain first. Only then does a send completion post more.
+    /// </summary>
+    internal bool SendBlocked { get; set; }
+
+    /// <summary>
     /// Gets whether the socket handle has been closed.
     /// Used to prevent double-close.
     /// </summary>

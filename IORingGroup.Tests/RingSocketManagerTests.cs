@@ -806,4 +806,81 @@ public class RingSocketManagerTests : IDisposable
         // A finalized socket's buffers release at the top of the *next* pass, which unregisters and disposes the non-pooled replacement.
         _manager.ProcessCompletions(_events);
     }
+
+    [Fact]
+    public void SendCompletion_LeavesUnflushedDataForTheFlush()
+    {
+        var socket = AcceptManaged(out var client);
+        client.ReceiveTimeout = 2000;
+        var received = new byte[16];
+
+        Write(socket, "first"u8);
+        _manager.ProcessSendQueue();
+        _manager.Submit();
+        Assert.Equal(5, client.Receive(received));
+
+        // Written after the flush, not queued yet: the consumer may still be adding to it this pass
+        "sec"u8.CopyTo(socket.SendBuffer.GetWriteSpan());
+        socket.SendBuffer.CommitWrite(3);
+
+        for (var i = 0; i < 100 && socket.SendBuffer.ReadableBytes > 3; i++)
+        {
+            _manager.ProcessCompletions(_events);
+            Thread.Sleep(1);
+        }
+
+        Assert.Equal(0, socket.SendsInFlight);
+        Assert.Equal(3, socket.SendBuffer.SendableBytes);
+
+        Write(socket, "ond"u8);
+        _manager.ProcessSendQueue();
+        Assert.Equal(1, socket.SendsInFlight);
+        _manager.Submit();
+        Assert.Equal(6, client.Receive(received));
+        Assert.Equal("second"u8.ToArray(), received[..6]);
+
+        client.Close();
+        ProcessUntilAllDisconnected();
+    }
+
+    [Fact]
+    public void SendCompletion_ContinuesAFlushThatHitTheOutstandingLimit()
+    {
+        var socket = AcceptManaged(out var client);
+        client.ReceiveTimeout = 2000;
+        var limit = _manager.MaxOutstandingSendsPerSocket;
+
+        for (var i = 0; i < limit; i++)
+        {
+            Write(socket, "a"u8);
+            _manager.ProcessSendQueue();
+        }
+
+        Write(socket, "b"u8);
+        _manager.ProcessSendQueue();
+        Assert.Equal(limit, socket.SendsInFlight);
+        Assert.Equal(1, socket.SendBuffer.SendableBytes);
+        _manager.Submit();
+
+        // No further QueueSend: the completion has to pick up what the flush could not post
+        for (var i = 0; i < 200 && !socket.SendDrained; i++)
+        {
+            _manager.ProcessCompletions(_events);
+            _manager.Submit();
+            Thread.Sleep(1);
+        }
+
+        Assert.True(socket.SendDrained);
+
+        var received = new byte[limit + 1];
+        for (var read = 0; read < received.Length;)
+        {
+            read += client.Receive(received, read, received.Length - read, SocketFlags.None);
+        }
+
+        Assert.Equal((byte)'b', received[limit]);
+
+        client.Close();
+        ProcessUntilAllDisconnected();
+    }
 }
