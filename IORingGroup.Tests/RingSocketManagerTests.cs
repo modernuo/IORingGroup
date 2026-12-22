@@ -844,6 +844,30 @@ public class RingSocketManagerTests : IDisposable
     }
 
     [Fact]
+    public void Disconnect_SendsDataThatWasNeverFlushed()
+    {
+        var socket = AcceptManaged(out var client);
+        client.ReceiveTimeout = 2000;
+
+        "bye"u8.CopyTo(socket.SendBuffer.GetWriteSpan());
+        socket.SendBuffer.CommitWrite(3);
+        socket.Disconnect();
+
+        for (var i = 0; i < 200 && client.Available < 3; i++)
+        {
+            _manager.ProcessCompletions(_events);
+            _manager.ProcessSendQueue();
+            _manager.Submit();
+            Thread.Sleep(1);
+        }
+
+        Assert.Equal(3, client.Available);
+
+        client.Close();
+        ProcessUntilAllDisconnected();
+    }
+
+    [Fact]
     public void SendCompletion_ContinuesAFlushThatHitTheOutstandingLimit()
     {
         var socket = AcceptManaged(out var client);
