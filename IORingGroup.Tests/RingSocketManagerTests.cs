@@ -817,6 +817,7 @@ public class RingSocketManagerTests : IDisposable
         Write(socket, "first"u8);
         _manager.ProcessSendQueue();
         _manager.Submit();
+        _ring.PeekCompletions(default); // epoll and kqueue send when polled
         Assert.Equal(5, client.Receive(received));
 
         // Written after the flush, not queued yet: the consumer may still be adding to it this pass
@@ -836,6 +837,7 @@ public class RingSocketManagerTests : IDisposable
         _manager.ProcessSendQueue();
         Assert.Equal(1, socket.SendsInFlight);
         _manager.Submit();
+        _ring.PeekCompletions(default);
         Assert.Equal(6, client.Receive(received));
         Assert.Equal("second"u8.ToArray(), received[..6]);
 
