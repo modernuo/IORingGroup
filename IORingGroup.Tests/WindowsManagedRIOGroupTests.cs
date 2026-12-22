@@ -747,4 +747,107 @@ public class WindowsManagedRIOGroupTests
             ring.UnregisterBuffer(bufferId);
         }
     }
+
+    [SkippableFact]
+    public void FailedSubmit_WithABacklogReady_DoesNotOverwriteUnreadCompletions()
+    {
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Windows only");
+
+        // More completions are ready than the user-space queue holds; a failure reported while they wait
+        // to be read must not land on top of one.
+        const int socketCount = 10;
+        const int sendsPerSocket = WindowsManagedRIOGroup.MaxConfigurableOutstandingSends;
+        const int total = socketCount * sendsPerSocket;
+
+        using var ring = new WindowsManagedRIOGroup(MaxConnections, sendsPerSocket);
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(socketCount);
+        var port = ((IPEndPoint)listener.LocalEndPoint!).Port;
+
+        using var sendBuffer = IORingBuffer.Create(64 * 1024);
+        var bufferId = ring.RegisterBuffer(sendBuffer);
+        Assert.True(bufferId >= 0);
+
+        var handles = new List<nint>();
+        var peers = new List<Socket>();
+        var connIds = new List<int>();
+
+        try
+        {
+            for (var i = 0; i < socketCount; i++)
+            {
+                var handle = RIOTestHelpers.CreateRIOClientSocket("127.0.0.1", port, out var addr);
+                Assert.NotEqual(-1, handle);
+                handles.Add(handle);
+                Assert.Equal(0, RIOTestHelpers.Connect(handle, ref addr));
+                peers.Add(listener.Accept());
+
+                var connId = ring.RegisterSocket(handle);
+                Assert.True(connId >= 0);
+                connIds.Add(connId);
+            }
+
+            for (var i = 0; i < total; i++)
+            {
+                ring.PrepareSendBuffer(connIds[i % socketCount], bufferId, 0, 1, (ulong)i);
+                ring.Submit();
+            }
+
+            // Every byte arriving means every send has been carried out
+            var received = new byte[sendsPerSocket];
+            foreach (var peer in peers)
+            {
+                peer.ReceiveTimeout = 5000;
+                for (var read = 0; read < sendsPerSocket;)
+                {
+                    read += peer.Receive(received);
+                }
+            }
+
+            Thread.Sleep(100);
+
+            const ulong failedId = 1_000_000;
+            var completions = new Completion[1024];
+            Assert.True(ring.PeekCompletions(completions) > 0);
+
+            // Reported synchronously, while everything peeked above is still unread
+            ring.PrepareSendBuffer(MaxConnections - 1, bufferId, 0, 1, failedId);
+            ring.Submit();
+
+            var seen = new HashSet<ulong>();
+            for (var pass = 0; pass < 100 && seen.Count <= total; pass++)
+            {
+                var count = ring.PeekCompletions(completions);
+                for (var i = 0; i < count; i++)
+                {
+                    Assert.True(seen.Add(completions[i].UserData), $"duplicate {completions[i].UserData}");
+                }
+
+                ring.AdvanceCompletionQueue(count);
+            }
+
+            Assert.Equal(total + 1, seen.Count);
+            Assert.Contains(failedId, seen);
+        }
+        finally
+        {
+            foreach (var connId in connIds)
+            {
+                ring.UnregisterSocket(connId);
+            }
+
+            foreach (var handle in handles)
+            {
+                RIOInterop.closesocket(handle);
+            }
+
+            foreach (var peer in peers)
+            {
+                peer.Dispose();
+            }
+
+            ring.UnregisterBuffer(bufferId);
+        }
+    }
 }

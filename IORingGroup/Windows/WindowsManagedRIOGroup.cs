@@ -809,18 +809,23 @@ public sealed unsafe class WindowsManagedRIOGroup : IIORingGroup
         const int batchSize = 256;
         var results = stackalloc RIORESULT[batchSize];
 
+        // Accepts and failed submissions also complete into the user-space queue, without checking for
+        // room, so RIO only fills half of it.
+        var limit = _cqEntries / 2;
+
         // Every socket's receives and sends share this queue in order, so completions left behind delay
         // the receives queued after them. Bounded: a pass posts nothing new, and each socket has at most
         // its reserved operations outstanding.
         while (true)
         {
             // Check user-space CQ space (back-pressure)
-            var cqSpace = _cqEntries - (_cqTail - _cqHead);
-            if (cqSpace == 0)
+            var queued = _cqTail - _cqHead;
+            if (queued >= limit)
             {
                 return;
             }
 
+            var cqSpace = limit - queued;
             var maxDequeue = cqSpace < batchSize ? cqSpace : batchSize;
             var count = _rio.RIODequeueCompletion(_rioCq, results, maxDequeue);
 
