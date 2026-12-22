@@ -749,6 +749,28 @@ public class WindowsManagedRIOGroupTests
     }
 
     [SkippableFact]
+    public void FailedSubmits_BeyondTheQueueSize_AreAllReported()
+    {
+        Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Windows only");
+
+        using var ring = new WindowsManagedRIOGroup(1);
+        const int total = 100;
+
+        for (var i = 0; i < total; i++)
+        {
+            ring.PrepareSendBuffer(0, 0, 0, 1, (ulong)i); // no such connection
+            ring.Submit();
+        }
+
+        var completions = new Completion[total + 1];
+        Assert.Equal(total, ring.PeekCompletions(completions));
+        for (var i = 0; i < total; i++)
+        {
+            Assert.Equal((ulong)i, completions[i].UserData);
+        }
+    }
+
+    [SkippableFact]
     public void FailedSubmit_WithABacklogReady_DoesNotOverwriteUnreadCompletions()
     {
         Skip.IfNot(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Windows only");
