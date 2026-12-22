@@ -20,13 +20,14 @@ public class RingSocketManagerTests : IDisposable
     {
     }
 
-    protected RingSocketManagerTests(int sendWorkers)
+    protected RingSocketManagerTests(int sendWorkers, int directSendBudgetUs = 0)
     {
         // Sized via RequiredRegisteredBuffers since the manager cross-checks it at construction;
         // +1 for the stand-in buffer PostSend_DrainsRetiringBufferBeforeCurrent registers on this ring.
         var registered = RingSocketManager.RequiredRegisteredBuffers(64, 64 * 1024, 64 * 1024, 0) + 1;
         _ring = System.Network.IORingGroup.Create(
-            queueSize: 256, maxOutstandingSends: sendWorkers > 0 ? 4 : 1, maxRegisteredBuffers: registered, sendWorkers: sendWorkers
+            queueSize: 256, maxOutstandingSends: sendWorkers > 0 ? 4 : 1, maxRegisteredBuffers: registered, sendWorkers: sendWorkers,
+            directSendBudgetUs: directSendBudgetUs
         );
         _manager = new RingSocketManager(_ring, maxSockets: 64, recvBufferSize: 64 * 1024, sendBufferSize: 64 * 1024);
         _events = new RingSocketEvent[64];

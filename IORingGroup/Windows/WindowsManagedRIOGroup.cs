@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -168,10 +169,11 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
     // Constructor
     // =========================================================================
 
-    public WindowsManagedRIOGroup(int maxConnections, int maxOutstandingSends = 1, int maxRegisteredBuffers = 0, int sendWorkers = 0)
+    public WindowsManagedRIOGroup(int maxConnections, int maxOutstandingSends = 1, int maxRegisteredBuffers = 0, int sendWorkers = 0, int directSendBudgetUs = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(sendWorkers);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(sendWorkers, MaxSendWorkers);
+        ArgumentOutOfRangeException.ThrowIfNegative(directSendBudgetUs);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxConnections, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxOutstandingSends, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maxOutstandingSends, MaxConfigurableOutstandingSends);
@@ -322,6 +324,8 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         {
             try
             {
+                _directSendBudget = directSendBudgetUs * (Stopwatch.Frequency / 1_000_000.0);
+                _directSendCost = InitialDirectSendCostUs * (Stopwatch.Frequency / 1_000_000.0);
                 _states = new int[maxConnections];
                 _staged = new bool[maxConnections];
                 _receiveRequests = new ReceiveRequest[maxConnections];
@@ -565,15 +569,30 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         var submitted = 0;
         var toSubmit = _sqTail - _sqHead;
 
+        if (_sendWorkers != null)
+        {
+            PlanSends(toSubmit);
+        }
+
         for (uint i = 0; i < toSubmit; i++)
         {
             var sqe = &_sq[_sqHead & _sqMask];
             ExecuteOp(sqe);
+
+            if (_sendsForWorkers > 0 && sqe->Opcode == (byte)IORingOp.Send)
+            {
+                WorkerSendQueued();
+            }
+
             _sqHead++;
             submitted++;
         }
 
-        HandStagedToWorkers();
+        if (_sendWorkers != null)
+        {
+            HandStagedToWorkers();
+            MeasureDirectSends();
+        }
 
         return submitted;
     }
@@ -773,7 +792,8 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         var retries = 0;
         const int maxRetries = 3;
 
-        var sendFlags = _sendWorkers == null ? 0u : RIO_MSG_DEFER;
+        var forWorker = _sendsForWorkers > 0 && sqe->Opcode == (byte)IORingOp.Send;
+        var sendFlags = forWorker ? RIO_MSG_DEFER : 0u;
 
         if (sqe->Opcode == (byte)IORingOp.Send)
         {
@@ -829,7 +849,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        if (_sendWorkers != null && sqe->Opcode == (byte)IORingOp.Send)
+        if (forWorker)
         {
             StageForWorker(connId);
         }

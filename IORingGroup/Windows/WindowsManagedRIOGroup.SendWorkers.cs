@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
 using static System.Network.Windows.RIOInterop;
@@ -20,6 +21,10 @@ namespace System.Network.Windows;
 /// connection's state, and the worker carries it out before handing back. <see cref="RingSocketManager"/>
 /// sends no more to a connection until then; a caller that does so directly waits for the hand-back.
 /// Windows may start a deferred send early, so an uncommitted send can already have arrived.
+/// With a direct send budget the workers only get what the owning thread has no time for: the front of the
+/// queue, so they start on it while the owning thread sends the rest. Only as many workers get a share as it
+/// takes to finish in about the same time; the others stay asleep. Any worker may take any connection, since
+/// it is back with the owning thread before its next send.
 /// Without workers none of this is allocated.
 /// </remarks>
 public sealed unsafe partial class WindowsManagedRIOGroup
@@ -67,6 +72,21 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     // What a worker has to report; only failures, so normally empty
     private readonly ConcurrentQueue<Completion>? _workerFailures;
     private readonly ConcurrentQueue<Handoff>? _failedCommits;
+
+    // A first guess, replaced by measurements
+    private const double InitialDirectSendCostUs = 16;
+
+    // Keeps the measurement alive when sends turn expensive
+    private const int MinDirectSends = 4;
+
+    // In Stopwatch ticks. A budget of 0 leaves every send to the workers.
+    private readonly double _directSendBudget;
+    private double _directSendCost;
+
+    // Of the submit under way
+    private int _sendsForWorkers;
+    private int _directSends;
+    private long _directSendsStart;
 
     // For tests: the next commit fails
     internal int FailNextCommit;
@@ -131,6 +151,21 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         return false;
     }
 
+    // For tests
+    internal int StartedSendWorkers
+    {
+        get
+        {
+            var started = 0;
+            foreach (var worker in _sendWorkers ?? [])
+            {
+                started += worker.Started ? 1 : 0;
+            }
+
+            return started;
+        }
+    }
+
     // For tests: holds connections with their workers
     internal void PauseSendWorkers()
     {
@@ -163,6 +198,51 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         }
     }
 
+    // Decides how many of the sends about to be submitted the workers get
+    private void PlanSends(uint count)
+    {
+        var sends = 0;
+        for (uint i = 0; i < count; i++)
+        {
+            if (_sq[(_sqHead + i) & _sqMask].Opcode == (byte)IORingOp.Send)
+            {
+                sends++;
+            }
+        }
+
+        _directSends = _directSendBudget > 0
+            ? Math.Min(sends, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)))
+            : 0;
+        _sendsForWorkers = sends - _directSends;
+
+        if (_sendsForWorkers == 0 && _directSends > 0)
+        {
+            _directSendsStart = Stopwatch.GetTimestamp();
+        }
+    }
+
+    // Counted whether or not the send succeeded, to keep in step with the plan
+    private void WorkerSendQueued()
+    {
+        if (--_sendsForWorkers == 0 && _directSends > 0)
+        {
+            HandStagedToWorkers();
+            _directSendsStart = Stopwatch.GetTimestamp();
+        }
+    }
+
+    private void MeasureDirectSends()
+    {
+        // Too few say little about the cost
+        if (_directSends >= MinDirectSends)
+        {
+            var cost = (double)(Stopwatch.GetTimestamp() - _directSendsStart) / _directSends;
+            _directSendCost += (Math.Max(cost, 1) - _directSendCost) / 16;
+        }
+
+        _directSends = 0;
+    }
+
     private void StageForWorker(int slot)
     {
         if (!_staged![slot])
@@ -180,6 +260,23 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             return;
         }
 
+        var workers = _sendWorkers!.Length;
+        var share = uint.MaxValue;
+        if (_directSendBudget > 0)
+        {
+            var waiting = (uint)_stagedSlots.Count;
+            foreach (var worker in _sendWorkers)
+            {
+                waiting += worker.Backlog;
+            }
+
+            workers = (int)Math.Clamp(Math.Ceiling(waiting * _directSendCost / _directSendBudget), 1, workers);
+
+            // Backlogs count towards it, so the shares of these workers always hold everything staged
+            share = (waiting + (uint)workers - 1) / (uint)workers;
+        }
+
+        var next = 0;
         foreach (var slot in _stagedSlots)
         {
             if (!_staged![slot])
@@ -189,12 +286,25 @@ public sealed unsafe partial class WindowsManagedRIOGroup
 
             _staged[slot] = false;
             _states![slot] = WithWorker; // published with the worker's tail
-            _sendWorkers![slot % _sendWorkers.Length].Add(HandoffFor(slot));
+
+            if (_directSendBudget > 0)
+            {
+                while (next < workers - 1 && _sendWorkers[next].Backlog >= share)
+                {
+                    next++;
+                }
+            }
+            else
+            {
+                next = slot % workers;
+            }
+
+            _sendWorkers[next].Add(HandoffFor(slot));
         }
 
         _stagedSlots.Clear();
 
-        foreach (var worker in _sendWorkers!)
+        foreach (var worker in _sendWorkers)
         {
             worker.Publish();
         }
@@ -380,6 +490,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     {
         private readonly WindowsManagedRIOGroup _ring;
         private readonly Thread _thread;
+        private bool _started; // on first use: a loop that keeps up never needs the thread
         private readonly AutoResetEvent _signal = new(false);
         private readonly ManualResetEvent _resume = new(true);
 
@@ -402,8 +513,12 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             _handoffs = new Handoff[BitOperations.RoundUpToPowerOf2((uint)maxConnections + 1)];
             _mask = (uint)_handoffs.Length - 1;
             _thread = new Thread(Run) { IsBackground = true, Name = $"RIO Send Worker {index}" };
-            _thread.Start();
         }
+
+        public bool Started => _started;
+
+        // What it was given and has not finished. Owner only.
+        public uint Backlog => _added - Volatile.Read(ref _head);
 
         public bool IsIdle => Volatile.Read(ref _head) == _tail;
 
@@ -417,6 +532,13 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             }
 
             Volatile.Write(ref _tail, _added);
+
+            if (!_started)
+            {
+                _started = true;
+                _thread.Start();
+                return;
+            }
 
             // Pairs with the worker's: one of the two always sees the other's write
             Interlocked.MemoryBarrier();
@@ -452,7 +574,11 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             _stop = true;
             Resume();
             _signal.Set();
-            _thread.Join();
+            if (_started)
+            {
+                _thread.Join();
+            }
+
             _signal.Dispose();
             _resume.Dispose();
         }
