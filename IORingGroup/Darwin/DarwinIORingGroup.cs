@@ -115,7 +115,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
         _changeList = new kevent[queueSize];
         _resultEvents = new kevent[queueSize];
 
-        // Allocate connection ID management arrays
         _connIdToFd = new int[maxConnections];
         _freeSlots = new int[maxConnections];
         _pendingRecvs = new PendingOp[maxConnections];
@@ -134,7 +133,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
         }
         _freeSlotCount = maxConnections;
 
-        // Default: one recv + one send buffer per connection
         _maxExternalBuffers = maxRegisteredBuffers > 0
             ? maxRegisteredBuffers
             : RingSocketManager.RequiredRegisteredBuffers(maxConnections);
@@ -221,8 +219,7 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PreparePollRemove(ulong userData)
     {
-        // For kqueue, we'd need to track the fd associated with this userData
-        // For now, ONESHOT handles cleanup automatically
+        // Nothing to remove: ONESHOT cleans up after itself
     }
 
     /// <inheritdoc/>
@@ -243,12 +240,10 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareConnect(nint fd, nint addr, int addrLen, ulong userData)
     {
-        // Connect is typically done synchronously on non-blocking socket
-        // Returns immediately with EINPROGRESS, then we wait for EVFILT_WRITE
+        // EINPROGRESS is completed by EVFILT_WRITE
         var result = Darwin.connect((int)fd, addr, addrLen);
         if (result == 0)
         {
-            // Immediate success (rare for TCP)
             AddCompletion(userData, 0);
         }
         else
@@ -256,7 +251,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             var errno = Marshal.GetLastPInvokeError();
             if (errno == EINPROGRESS)
             {
-                // Connection in progress — find connId and store as pending send
                 var connId = FindConnIdByFd((int)fd);
                 if (connId >= 0)
                 {
@@ -320,7 +314,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareClose(nint fd, ulong userData)
     {
-        // Close is synchronous - execute immediately
         var result = Darwin.close((int)fd);
         AddCompletion(userData, result == 0 ? 0 : -Marshal.GetLastPInvokeError());
     }
@@ -329,7 +322,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareCancel(ulong targetUserData, ulong userData)
     {
-        // Scan fixed arrays for matching userData — O(n) but cancellation is rare
         for (var i = 0; i < _maxConnections; i++)
         {
             if (_hasRecv[i] && _pendingRecvs[i].UserData == targetUserData)
@@ -344,7 +336,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             }
         }
 
-        // Also check accepts
         nint? toRemove = null;
         foreach (var kvp in _pendingAccepts)
         {
@@ -369,7 +360,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareShutdown(nint fd, int how, ulong userData)
     {
-        // Shutdown is synchronous
         var result = Darwin.shutdown((int)fd, how);
         AddCompletion(userData, result == 0 ? 0 : -Marshal.GetLastPInvokeError());
     }
@@ -431,14 +421,13 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             }
         }
 
-        // Submit all kqueue changes
         if (_changeCount > 0)
         {
             var result = Darwin.kevent(_kqueueFd, _changeList, _changeCount, null, 0, nint.Zero);
             if (result < 0)
             {
                 var errno = Marshal.GetLastPInvokeError();
-                // Log error but don't throw - some changes may have succeeded
+                // Not thrown: some changes may have landed
                 Console.Error.WriteLine($"[DarwinIORingGroup] kevent submit failed: errno {errno}");
 
                 // Forget what this round claimed to arm so the next Submit retries everything;
@@ -463,7 +452,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     {
         var submitted = Submit();
 
-        // Wait for at least waitNr completions
         while (CompletionQueueCount < waitNr)
         {
             PollAndExecute(-1);
@@ -476,10 +464,8 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int PeekCompletions(Span<Completion> completions)
     {
-        // Poll kqueue for ready events and execute I/O
         PollAndExecute(0);
 
-        // Copy completions to output
         var available = CompletionQueueCount;
         var count = Math.Min(available, completions.Length);
 
@@ -545,13 +531,11 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
                 continue;
             }
 
-            // Check for accept events first (by checking the accept dictionary)
             if (_pendingAccepts.Remove(fd, out var acceptOp))
             {
                 // The ONESHOT filter died on delivery; a re-posted accept must be re-armed.
                 _acceptsSubmitted.Remove(fd);
 
-                // Check for errors on accept
                 if ((ev.flags & (ushort)kqueue_flags.ERROR) != 0)
                 {
                     AddCompletion(acceptOp.UserData, -(int)ev.data);
@@ -562,7 +546,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
                 continue;
             }
 
-            // Connection event — extract connId from udata
             var connId = (int)ev.udata;
             if (connId < 0 || connId >= _maxConnections)
             {
@@ -582,7 +565,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             }
             MarkDirty(connId);
 
-            // Check for errors
             if ((ev.flags & (ushort)kqueue_flags.ERROR) != 0)
             {
                 if (_hasRecv[connId])
@@ -598,7 +580,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
                 continue;
             }
 
-            // Handle based on filter type
             if (ev.filter == (short)kqueue_filter.READ && _hasRecv[connId])
             {
                 ExecuteRecv(connId);
@@ -702,7 +683,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     {
         if (_changeCount >= _changeList.Length)
         {
-            // Flush changes to make room
             Darwin.kevent(_kqueueFd, _changeList, _changeCount, null, 0, nint.Zero);
             _changeCount = 0;
         }
@@ -716,7 +696,7 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
         };
     }
 
-    // The operation has already run, so its completion cannot be refused, and overwriting an unread one loses it
+    // Already executed, so it cannot be refused, and overwriting an unread completion loses it
     private void GrowCompletionQueue()
     {
         var entries = new Completion[_cqEntries.Length * 2];
@@ -817,14 +797,12 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             return -1;
         }
 
-        // Create TCP socket
         var fd = Darwin.socket(addr.Family, SOCK_STREAM, IPPROTO_TCP);
         if (fd < 0)
         {
             return -1;
         }
 
-        // Set non-blocking FIRST
         var flags = Darwin.fcntl(fd, F_GETFL, 0);
         if (flags < 0 || Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
         {
@@ -832,14 +810,11 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             return -1;
         }
 
-        // SO_REUSEADDR for quick restart
         var optval = 1;
         Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (nint)(&optval), sizeof(int));
 
-        // TCP_NODELAY (disable Nagle)
         Darwin.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (nint)(&optval), sizeof(int));
 
-        // Disable SO_LINGER
         var linger = new linger { l_onoff = 0, l_linger = 0 };
         Darwin.setsockopt(fd, SOL_SOCKET, SO_LINGER, (nint)(&linger), sizeof(linger));
 
@@ -890,18 +865,15 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
     {
         var fd = (int)socket;
 
-        // Set non-blocking
         var flags = Darwin.fcntl(fd, F_GETFL, 0);
         if (flags >= 0)
         {
             Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         }
 
-        // TCP_NODELAY (disable Nagle)
         var optval = 1;
         Darwin.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (nint)(&optval), sizeof(int));
 
-        // Disable SO_LINGER
         var linger = new linger { l_onoff = 0, l_linger = 0 };
         Darwin.setsockopt(fd, SOL_SOCKET, SO_LINGER, (nint)(&linger), sizeof(linger));
     }
@@ -914,7 +886,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             return -1;
         }
 
-        // Pop from free stack
         var connId = _freeSlots[--_freeSlotCount];
         _connIdToFd[connId] = (int)socket;
 
@@ -933,12 +904,10 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             return;
         }
 
-        // Clear pending ops
         _hasRecv[connId] = false;
         _hasSend[connId] = false;
         _armedIo[connId] = 0;
 
-        // Return slot to free stack
         _connIdToFd[connId] = -1;
         _freeSlots[_freeSlotCount++] = connId;
         MarkDirty(connId);
@@ -1005,7 +974,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             throw new InvalidOperationException($"Maximum of {_maxExternalBuffers} external buffers reached");
         }
 
-        // Find first free slot
         for (var i = 0; i < _maxExternalBuffers; i++)
         {
             if (_externalBufferPtrs[i] == 0)
@@ -1118,7 +1086,6 @@ public sealed unsafe partial class DarwinIORingGroup : IIORingGroup
             spinner.SpinOnce();
         }
 
-        // Clear pending ops
         for (var i = 0; i < _maxConnections; i++)
         {
             _hasRecv[i] = false;

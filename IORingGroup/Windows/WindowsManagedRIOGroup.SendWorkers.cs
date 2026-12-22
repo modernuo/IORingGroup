@@ -15,17 +15,13 @@ namespace System.Network.Windows;
 /// nothing, and a worker commits it, which is where TCP does its work.
 /// </summary>
 /// <remarks>
-/// A request queue is not thread safe, so it always has one owner. <see cref="Submit"/> hands each
-/// connection it queued a send for to a worker, which commits and hands it back. Until then the owning
-/// thread leaves the queue alone: a receive or a close it needs meanwhile is left as a request in the
-/// connection's state, and the worker carries it out before handing back. <see cref="RingSocketManager"/>
-/// sends no more to a connection until then; a caller that does so directly waits for the hand-back.
+/// A request queue is not thread safe, so it always has one owner. <see cref="Submit"/> hands connections with
+/// queued sends to the workers, which commit and hand them back. A receive or close wanted meanwhile is left in
+/// the connection's state for the worker. Another send has to wait for the hand-back, which
+/// <see cref="RingSocketManager"/> avoids. Any worker may take any connection.
+/// With a direct send budget the workers get the front of the queue, to start on while the owning thread sends
+/// the rest, and only as many get a share as it takes for each to stay within about the same budget.
 /// Windows may start a deferred send early, so an uncommitted send can already have arrived.
-/// With a direct send budget the workers only get what the owning thread has no time for: the front of the
-/// queue, so they start on it while the owning thread sends the rest. Only as many workers get a share as it
-/// takes for each to stay within about the same budget; the others stay asleep. Any worker may take any
-/// connection, since it is back with the owning thread before its next send.
-/// Without workers none of this is allocated.
 /// </remarks>
 public sealed unsafe partial class WindowsManagedRIOGroup
 {
@@ -351,7 +347,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         return TryRequest(slot, ReceiveWanted);
     }
 
-    // RingSocketManager never sends to a connection a worker holds; this covers direct users of the ring
+    // Only for direct users of the ring: RingSocketManager never sends to a connection a worker holds
     private void WaitForHandBack(int slot)
     {
         var spinner = new SpinWait();
@@ -509,7 +505,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
 
         public bool Used => _added != 0;
 
-        // What it was given and has not finished. Owner only.
+        // Given to it and not finished. Owner only.
         public uint Backlog => _added - Volatile.Read(ref _head);
 
         public bool IsIdle => Volatile.Read(ref _head) == _tail;

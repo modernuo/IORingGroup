@@ -33,11 +33,8 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     private readonly bool[] _hasRecv;
     private readonly bool[] _hasSend;
 
-    // Recv/send interest bits (EPOLLIN | EPOLLOUT) currently armed in epoll for
-    // each connection, or 0 if disarmed. Recv and send share a single fd, so a
-    // single EPOLL_CTL_MOD sets the combined mask. EPOLLONESHOT disarms the whole
-    // fd on any event, so this is reset to 0 the moment an event is delivered and
-    // Submit() re-arms whatever direction is still pending.
+    // Recv/send bits armed in epoll per connection. Both share one fd, so one EPOLL_CTL_MOD sets the combined mask.
+    // EPOLLONESHOT disarms it on any event, after which Submit() re-arms what is still pending.
     private readonly uint[] _armedIo;
 
     // Dirty-connection queue: Submit() re-examines only connections whose arming inputs changed
@@ -106,17 +103,13 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
         _maxConnections = maxConnections;
         _maxEvents = queueSize;
 
-        // Determine epoll_event struct size based on architecture
         _epollEventSize = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 16 : 12;
 
-        // Allocate completion queue (ring buffer)
         _cqMask = queueSize * 2 - 1;
         _cqEntries = new Completion[queueSize * 2];
 
-        // Allocate epoll_wait event buffer
         _eventBuffer = new byte[_maxEvents * _epollEventSize];
 
-        // Allocate connection ID management arrays
         _connIdToFd = new int[maxConnections];
         _freeSlots = new int[maxConnections];
         _pendingRecvs = new PendingOp[maxConnections];
@@ -135,14 +128,12 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
         }
         _freeSlotCount = maxConnections;
 
-        // Default: one recv + one send buffer per connection
         _maxExternalBuffers = maxRegisteredBuffers > 0
             ? maxRegisteredBuffers
             : RingSocketManager.RequiredRegisteredBuffers(maxConnections);
         _externalBufferPtrs = new nint[_maxExternalBuffers];
         _externalBufferLengths = new int[_maxExternalBuffers];
 
-        // Create epoll instance
         _epollFd = Syscalls.epoll_create1(EPOLL_CLOEXEC);
         if (_epollFd < 0)
         {
@@ -285,11 +276,9 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareConnect(nint fd, nint addr, int addrLen, ulong userData)
     {
-        // Attempt synchronous connect on a non-blocking socket
         var result = Syscalls.connect((int)fd, addr, addrLen);
         if (result == 0)
         {
-            // Immediate success (rare for TCP)
             AddCompletion(userData, 0);
         }
         else
@@ -297,7 +286,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             var errno = Marshal.GetLastPInvokeError();
             if (errno == EINPROGRESS)
             {
-                // Connection in progress — store as pending send with Connect opcode
                 var connId = FindConnIdByFd((int)fd);
                 if (connId >= 0)
                 {
@@ -326,7 +314,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareClose(nint fd, ulong userData)
     {
-        // Close is synchronous — execute immediately
         var result = Syscalls.close((int)fd);
         AddCompletion(userData, result == 0 ? 0 : -Marshal.GetLastPInvokeError());
     }
@@ -335,7 +322,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareCancel(ulong targetUserData, ulong userData)
     {
-        // Scan arrays, remove matching, add completion
         for (var i = 0; i < _maxConnections; i++)
         {
             if (_hasRecv[i] && _pendingRecvs[i].UserData == targetUserData)
@@ -360,7 +346,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PrepareShutdown(nint fd, int how, ulong userData)
     {
-        // Shutdown is synchronous
         var result = Syscalls.shutdown((int)fd, how);
         AddCompletion(userData, result == 0 ? 0 : -Marshal.GetLastPInvokeError());
     }
@@ -421,10 +406,7 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     {
         var submitted = 0;
 
-        // Arm each dirty connection for the full set of directions it wants. Recv and send share
-        // one fd, so always MOD the combined mask — arming one direction must never drop the
-        // other. EPOLLONESHOT disarms the fd on delivery, which marks the connection dirty for
-        // re-arming here.
+        // Always MOD the combined mask: recv and send share one fd, so arming one must never drop the other
         var dirty = _dirtyCount;
         _dirtyCount = 0;
         for (var d = 0; d < dirty; d++)
@@ -460,7 +442,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
 
             var events = want | (uint)(epoll_events.EPOLLET | epoll_events.EPOLLONESHOT | epoll_events.EPOLLRDHUP);
 
-            // Arm epoll with connId as data
             if (EpollCtlMod(fd, events, (long)i))
             {
                 _armedIo[i] = want;
@@ -473,7 +454,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             }
         }
 
-        // Arm pending accepts
         foreach (var kvp in _pendingAccepts)
         {
             var listenFd = kvp.Key;
@@ -517,8 +497,7 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             return;
         }
 
-        // Block up to timeoutMs for readiness, executing any ready I/O into completions.
-        // Lets the caller sleep instead of busy-polling PeekCompletions.
+        // Blocks for readiness, executing any ready I/O into completions
         PollAndExecute(timeoutMs);
     }
 
@@ -555,10 +534,8 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int PeekCompletions(Span<Completion> completions)
     {
-        // Poll epoll for ready events and execute I/O
         PollAndExecute(timeoutMs: 0);
 
-        // Copy completions to output
         var available = CompletionQueueCount;
         var count = Math.Min(available, completions.Length);
 
@@ -599,13 +576,11 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             var errno = Marshal.GetLastPInvokeError();
             if (errno == EINTR)
             {
-                // Interrupted by a signal — the caller re-polls. Returning here
-                // (rather than looping internally) keeps SubmitAndWait responsive.
+                // Interrupted by a signal; returning keeps SubmitAndWait responsive
                 return;
             }
 
-            // A hard error (e.g. EBADF) would otherwise spin SubmitAndWait's wait
-            // loop forever. Surface it instead of silently swallowing it.
+            // A hard error (e.g. EBADF) would otherwise spin SubmitAndWait's wait loop forever
             throw new InvalidOperationException($"epoll_wait() failed: errno {errno}");
         }
 
@@ -644,7 +619,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
 
                 if (IsAcceptData(data))
                 {
-                    // Accept event
                     var listenFd = DecodeAcceptData(data);
                     _acceptsSubmitted.Remove(listenFd);
 
@@ -655,7 +629,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
                 }
                 else
                 {
-                    // Connection event — data is connId
                     var connId = (int)data;
                     if (connId < 0 || connId >= _maxConnections)
                     {
@@ -667,7 +640,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
                     _armedIo[connId] = 0;
                     MarkDirty(connId);
 
-                    // Handle error conditions
                     if ((events & ((uint)epoll_events.EPOLLERR | (uint)epoll_events.EPOLLHUP)) != 0)
                     {
                         var errorResult = (events & (uint)epoll_events.EPOLLERR) != 0 ? -32 : 0; // -EPIPE = -32
@@ -689,13 +661,11 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
                         continue;
                     }
 
-                    // Handle EPOLLIN (recv ready)
                     if ((events & (uint)epoll_events.EPOLLIN) != 0 && _hasRecv[connId])
                     {
                         ExecuteRecv(connId);
                     }
 
-                    // Handle EPOLLOUT (send ready or connect complete)
                     if ((events & (uint)epoll_events.EPOLLOUT) != 0 && _hasSend[connId])
                     {
                         if (_pendingSends[connId].Opcode == (byte)IORingOp.Connect)
@@ -708,8 +678,7 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
                         }
                     }
 
-                    // Handle EPOLLRDHUP (remote hangup) — complete recv with 0 if still pending
-                    // Use else-if to avoid duplicate completions when EPOLLIN and EPOLLRDHUP fire together
+                    // A remote hangup completes a pending recv with 0; else-if, as it can come together with EPOLLIN
                     else if ((events & (uint)epoll_events.EPOLLRDHUP) != 0 && _hasRecv[connId])
                     {
                         var recvUserData = _pendingRecvs[connId].UserData;
@@ -859,8 +828,7 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             var errno = Marshal.GetLastPInvokeError();
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                // No data ready yet — keep pending (don't clear _hasRecv), return.
-                // _armedIo was cleared in PollAndExecute, so Submit() re-arms EPOLLIN.
+                // No data yet: stays pending, and Submit() re-arms EPOLLIN
                 return;
             }
 
@@ -884,8 +852,7 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             var errno = Marshal.GetLastPInvokeError();
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                // Buffer full — keep pending, return.
-                // _armedIo was cleared in PollAndExecute, so Submit() re-arms EPOLLOUT.
+                // Buffer full: stays pending, and Submit() re-arms EPOLLOUT
                 return;
             }
 
@@ -910,7 +877,7 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
         AddCompletion(op.UserData, error == 0 ? 0 : -error);
     }
 
-    // The operation has already run, so its completion cannot be refused, and overwriting an unread one loses it
+    // Already executed, so it cannot be refused, and overwriting an unread completion loses it
     private void GrowCompletionQueue()
     {
         var entries = new Completion[_cqEntries.Length * 2];
@@ -948,9 +915,8 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
         // Build epoll_event in a stack buffer
         var evBuf = stackalloc byte[16]; // max size (ARM64)
 
-        // Zero explicitly. The module is compiled with [module: SkipLocalsInit], so the
-        // stackalloc arrives with garbage, and the ARM64 layout below writes only bytes
-        // 0-3 and 8-15 — leaving the alignment padding at 4-7 to leak to the kernel.
+        // The module has SkipLocalsInit, and the ARM64 layout below never writes the padding at 4-7, which would leak
+        // to the kernel
         *(ulong*)evBuf = 0;
         *(ulong*)(evBuf + 8) = 0;
 
@@ -1046,24 +1012,19 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             return -1;
         }
 
-        // Create non-blocking TCP socket
         var fd = Syscalls.socket(addr.Family, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
         if (fd < 0)
         {
             return -1;
         }
 
-        // Enable SO_REUSEADDR for quick restart (bind over TIME_WAIT sockets).
-        // Matches the io_uring and Darwin listeners; without it a fast restart
-        // fails to bind while the previous port is still in TIME_WAIT.
+        // Matches the io_uring and Darwin listeners: a fast restart has to bind over TIME_WAIT
         var optval = 1;
         Syscalls.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (nint)(&optval), sizeof(int));
 
-        // Enable TCP_NODELAY (disable Nagle)
         optval = 1;
         Syscalls.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (nint)(&optval), sizeof(int));
 
-        // Disable SO_LINGER
         var linger = new LingerOption { OnOff = 0, Seconds = 0 };
         Syscalls.setsockopt(fd, SOL_SOCKET, SO_LINGER, (nint)(&linger), sizeof(LingerOption));
 
@@ -1113,18 +1074,15 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
     {
         var fd = (int)socket;
 
-        // Set non-blocking
         var flags = Syscalls.fcntl(fd, F_GETFL, 0);
         if (flags >= 0)
         {
             Syscalls.fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         }
 
-        // TCP_NODELAY (disable Nagle)
         var optval = 1;
         Syscalls.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (nint)(&optval), sizeof(int));
 
-        // Disable SO_LINGER
         var linger = new LingerOption { OnOff = 0, Seconds = 0 };
         Syscalls.setsockopt(fd, SOL_SOCKET, SO_LINGER, (nint)(&linger), sizeof(LingerOption));
     }
@@ -1139,14 +1097,12 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
 
         var fd = (int)socket;
 
-        // Pop from free stack
         var connId = _freeSlots[--_freeSlotCount];
         _connIdToFd[connId] = fd;
         _armedIo[connId] = 0;
         MarkDirty(connId);
 
-        // Add to epoll with EPOLLET|EPOLLONESHOT but no initial event mask
-        // This registers the fd; actual interest will be set by Submit()
+        // No interest yet; Submit() sets it
         var evBuf = stackalloc byte[16];
 
         // Zero explicitly — see EpollCtlMod for why the padding cannot be left to chance.
@@ -1182,15 +1138,12 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             return;
         }
 
-        // Remove from epoll
         Syscalls.epoll_ctl(_epollFd, (int)epoll_op.EPOLL_CTL_DEL, fd, 0);
 
-        // Clear pending ops
         _hasRecv[connId] = false;
         _hasSend[connId] = false;
         _armedIo[connId] = 0;
 
-        // Return slot to free stack
         _connIdToFd[connId] = -1;
         _freeSlots[_freeSlotCount++] = connId;
         MarkDirty(connId);
@@ -1257,7 +1210,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             throw new InvalidOperationException($"Maximum of {_maxExternalBuffers} external buffers reached");
         }
 
-        // Find first free slot
         for (var i = 0; i < _maxExternalBuffers; i++)
         {
             if (_externalBufferPtrs[i] == 0)
@@ -1356,7 +1308,6 @@ public sealed unsafe partial class LinuxEpollGroup : IIORingGroup
             spinner.SpinOnce();
         }
 
-        // Clear pending ops
         for (var i = 0; i < _maxConnections; i++)
         {
             _hasRecv[i] = false;

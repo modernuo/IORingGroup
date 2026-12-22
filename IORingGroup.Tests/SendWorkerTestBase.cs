@@ -7,7 +7,7 @@ using System.Network;
 
 namespace IORingGroup.Tests;
 
-/// <summary>Runs every manager test again with send workers, plus those any split between them and the loop must pass.</summary>
+/// <summary>Runs every manager test again with send workers, plus tests that hold for any split of the work.</summary>
 public abstract class SendWorkerTestBase : RingSocketManagerTests
 {
     protected SendWorkerTestBase(int sendWorkers, int directSendBudgetUs) : base(sendWorkers, directSendBudgetUs)

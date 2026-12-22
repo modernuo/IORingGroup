@@ -44,12 +44,11 @@ public static class IORingGroup
     /// <see cref="IIORingGroup.SendWorkers"/>.
     /// </param>
     /// <param name="directSendBudgetUs">
-    /// With <paramref name="sendWorkers"/>, about how many microseconds each submit may spend sending on the
-    /// calling thread, which always takes at least four connections. The workers get the rest, and
-    /// <paramref name="sendWorkers"/> is then a maximum: only as many get work as it takes for each to stay
-    /// within about the same time, while the others sleep. 0 (default) leaves every send to the workers. Sends
-    /// that a close or shutdown in the same submit has to follow always go out on the calling thread, outside
-    /// the budget.
+    /// With <paramref name="sendWorkers"/>, about how many microseconds a submit may spend sending on the calling
+    /// thread, which always takes at least four connections. The workers get the rest: as few of them as can each
+    /// stay within about the same time, up to <paramref name="sendWorkers"/>. 0 (default) leaves every send to the
+    /// workers. Sends that a close or shutdown in the same submit has to follow go out on the calling thread,
+    /// outside the budget.
     /// </param>
     /// <returns>Platform-specific IIORingGroup implementation.</returns>
     /// <exception cref="PlatformNotSupportedException">Thrown if the current platform is not supported.</exception>

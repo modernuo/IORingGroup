@@ -202,18 +202,14 @@ public sealed class RingSocketManager : IDisposable
     internal IORingBufferPool? InitialRecvPool => _initialRecvPool;
     internal IORingBufferPool? InitialSendPool => _initialSendPool;
 
-    // Socket storage
     private readonly RingSocket?[] _sockets;
     private readonly ushort[] _generations;
     private int _nextFreeSlot;
 
-    // Completions buffer
     private readonly Completion[] _completions;
 
-    // Send queue (flush-and-forget)
     private readonly Queue<RingSocket> _sendQueue = new();
 
-    // Disconnect queue
     private readonly Queue<RingSocket> _disconnectQueue = new();
     private readonly List<RingSocket> _releasePending = new();
 
@@ -295,8 +291,7 @@ public sealed class RingSocketManager : IDisposable
             throw new ArgumentOutOfRangeException(nameof(maxSockets), "Must be positive");
         }
 
-        // Named for this constructor's parameters rather than the pool's, and before anything is
-        // allocated: the pools fill lazily, so an unusable size must not wait for the first accept
+        // Named for this constructor's parameters; pools fill lazily, and a bad size must not wait for an accept
         IORingBuffer.ValidateSize(recvBufferSize);
         IORingBuffer.ValidateSize(sendBufferSize);
 
@@ -615,8 +610,7 @@ public sealed class RingSocketManager : IDisposable
             return null;
         }
 
-        // One unwind for every exit that is not a live socket, thrown ones included: an argument
-        // error propagates by design and must not take the recv buffer with it
+        // One unwind for every failed exit, thrown ones included
         var owned = false;
         IORingBuffer? sendBuffer = null;
         try
@@ -653,8 +647,8 @@ public sealed class RingSocketManager : IDisposable
             }
             catch
             {
-                // Nothing is outstanding: PostRecv marks RecvPending only once the op is built, so the
-                // socket can be unpublished here and the finally below reclaims both buffers
+                // PostRecv marks RecvPending only once the op is built, so nothing is outstanding and the finally below
+                // reclaims both buffers
                 _sockets[slotId] = null;
                 ConnectedCount--;
                 Unregister(socket);
@@ -792,7 +786,7 @@ public sealed class RingSocketManager : IDisposable
 
                 case IORingUserData.OpShutdown:
                 {
-                    // Shutdown completion - nothing to do, FIN was sent
+                    // Nothing to do: the FIN was sent
                     // The recv will complete with 0 when client responds with FIN
                     break;
                 }
@@ -821,10 +815,9 @@ public sealed class RingSocketManager : IDisposable
     }
 
     /// <summary>
-    /// Gets as many queued sends as possible under way, for a caller about to stop processing for a while,
-    /// and waits until the send workers have dealt with theirs. Best effort: whatever the ring has no room
-    /// for, or needs a completion first, goes out on later passes, as does everything on epoll and kqueue,
-    /// which send while processing completions.
+    /// Gets as many queued sends as possible under way and waits for the send workers, for a caller about to stop
+    /// processing for a while. Best effort: what the ring has no room for, or needs a completion first, goes out on
+    /// later passes, as does everything on epoll and kqueue.
     /// </summary>
     /// <param name="timeoutMs">Longest time to wait for the workers.</param>
     public void DrainSendQueue(int timeoutMs)
@@ -1088,7 +1081,7 @@ public sealed class RingSocketManager : IDisposable
 
             socket.SendQueued = false;
 
-            // Post send even if DisconnectPending - we need to drain the buffer before disconnecting
+            // Also with DisconnectPending: the buffer drains before the disconnect
             if (socket.Connected)
             {
                 PostSend(socket);
@@ -1210,9 +1203,8 @@ public sealed class RingSocketManager : IDisposable
             return 0;
         }
 
-        // Short send: routine on send() semantics, absent on RIO. Recoverable only while nothing
-        // else is outstanding; sends already posted beyond the gap cannot be repaired in order, and
-        // a corrupted stream is worse than a dropped connection.
+        // Short send: routine with send(), absent on RIO. Only recoverable with nothing else outstanding, since
+        // sends already posted beyond the gap cannot be put back in order.
         if (result != posted)
         {
             if (socket.SendsInFlight > 0)
@@ -1244,11 +1236,8 @@ public sealed class RingSocketManager : IDisposable
         buffer.CommitRead(result);
         RetireIfDrained(socket, buffer);
 
-        // Continue a flush the outstanding limit or a retiring buffer cut short, or drain a closing socket.
-        // Anything else waits for its own flush: posting it here would split one flush into two sends.
-        // SendableBytes, not ReadableBytes: the latter now also counts bytes still in flight.
-        // One already queued is continued by the queue: posting here would leave that entry to send early
-        // whatever is written next.
+        // Only continues a flush cut short, or drains a closing socket: anything else would split one flush into two
+        // sends. What is queued already is continued by the queue. ReadableBytes would count bytes still in flight.
         if (socket.Connected && !socket.SendQueued && (socket.SendBlocked || socket.DisconnectPending) && socket.SendSource.SendableBytes > 0)
         {
             PostSend(socket);
@@ -1476,8 +1465,7 @@ public sealed class RingSocketManager : IDisposable
             return false;
         }
 
-        // Already requested and a recv is armed: it applies at that recv's completion. Reporting
-        // true lets the caller wait for it instead of treating the request as refused.
+        // Applies when the armed recv completes; true tells the caller to wait for that
         if (socket.RecvPromotionPending && socket.RecvPending)
         {
             return true;
@@ -1487,8 +1475,7 @@ public sealed class RingSocketManager : IDisposable
 
         if (!socket.RecvPending)
         {
-            // Full buffer: nothing is armed, so no completion can apply this later. Swap now and
-            // re-arm on the new buffer, or report the failure so the caller can try again.
+            // Full buffer: nothing is armed that could apply this later, so swap and re-arm now or report the failure
             if (!PromoteRecvBufferNow(socket))
             {
                 socket.RecvPromotionPending = false;
@@ -1512,8 +1499,7 @@ public sealed class RingSocketManager : IDisposable
 
         if (!TryAcquireLazy(_recvBufferPool, out var next))
         {
-            // Stays on the initial buffer: the deferred path retries at the next completion, the
-            // immediate path reports false so the caller can retry.
+            // Stays on the initial buffer: the deferred path retries later, the immediate one reports false
             return false;
         }
 
@@ -1679,8 +1665,7 @@ public sealed class RingSocketManager : IDisposable
 
     private void ProcessDisconnectQueue(Span<RingSocketEvent> events, ref int eventCount)
     {
-        // A socket whose Disconnected event does not fit waits for the next pass rather than
-        // losing the event.
+        // No room for its Disconnected event: waits for the next pass
         while (_disconnectQueue.Count > 0 && eventCount < events.Length)
         {
             var socket = _disconnectQueue.Dequeue();
@@ -1690,8 +1675,7 @@ public sealed class RingSocketManager : IDisposable
             Unregister(socket);
             CloseHandle(socket);
 
-            // The consumer may still read this pass's events from these buffers; the slot goes with
-            // them so capacity is not freed ahead of the buffers
+            // The consumer may still read this pass's events from these buffers; the slot is freed along with them
             _releasePending.Add(socket);
             ConnectedCount--;
 
@@ -1732,7 +1716,7 @@ public sealed class RingSocketManager : IDisposable
 
         _disposed = true;
 
-        // Close all sockets (close first, then unregister for graceful close)
+        // Closed before unregistering, for a graceful close
         for (var i = 0; i < _maxSockets; i++)
         {
             var socket = _sockets[i];
@@ -1751,7 +1735,6 @@ public sealed class RingSocketManager : IDisposable
             spinner.SpinOnce(-1);
         }
 
-        // Dispose buffer pools
         _recvBufferPool.Dispose();
         _sendBufferPool.Dispose();
         _initialRecvPool?.Dispose();

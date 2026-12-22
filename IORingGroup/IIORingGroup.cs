@@ -250,10 +250,9 @@ public interface IIORingGroup : IDisposable
     /// </summary>
     /// <param name="connId">The connection ID returned by <see cref="RegisterSocket"/>.</param>
     /// <remarks>
-    /// Call this before closing the socket, which is what frees the request queue on Windows RIO.
-    /// epoll and kqueue forget operations still pending on it, so wait for those first. On RIO they complete
-    /// once the socket is closed; close it right after this, as a send a worker could not start is no longer
-    /// reported.
+    /// Call this before closing the socket, which is what frees the request queue on Windows RIO, and close it right
+    /// after: a send a worker could not start is no longer reported. epoll and kqueue forget operations still
+    /// pending, so wait for those first; on RIO they complete once the socket is closed.
     /// </remarks>
     void UnregisterSocket(int connId);
 
