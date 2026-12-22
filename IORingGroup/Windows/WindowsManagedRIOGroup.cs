@@ -327,7 +327,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
                 _directSendBudget = directSendBudgetUs * (Stopwatch.Frequency / 1_000_000.0);
                 _directSendCost = InitialDirectSendCostUs * (Stopwatch.Frequency / 1_000_000.0);
                 _states = new int[maxConnections];
-                _staged = new bool[maxConnections];
+                _staged = new int[maxConnections];
                 _receiveRequests = new ReceiveRequest[maxConnections];
                 _stagedSlots = new List<int>(maxConnections);
                 _workerFailures = new ConcurrentQueue<Completion>();
