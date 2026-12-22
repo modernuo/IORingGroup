@@ -85,8 +85,11 @@ public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
         ProcessUntilAllDisconnected();
     }
 
-    [SkippableFact]
-    public void ConnectionWithSendsOnBothSidesOfTheSplit_DoesNotWaitForAWorker()
+    [SkippableTheory]
+    [InlineData(null)]
+    [InlineData(SocketShutdown.Receive)]
+    [InlineData(SocketShutdown.Send)]
+    public void SubmitWithMoreForTheSameConnection_DoesNotWaitForAWorker(SocketShutdown? shutdown)
     {
         RequireWorkers(_ring);
         using var buffer = IORingBuffer.Create(64 * 1024);
@@ -94,30 +97,44 @@ public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
         buffer.GetWriteSpan()[1] = 2;
         var bufferId = _ring.RegisterBuffer(buffer);
 
-        var handles = new nint[DirectSends];
-        var clients = new Socket[DirectSends];
-        var slots = new int[DirectSends];
-        for (var i = 0; i < DirectSends; i++)
+        // The first is either sent to twice or done before the end, so the direct share covers the rest
+        var sendsTwice = shutdown != SocketShutdown.Send;
+        var count = sendsTwice ? DirectSends : DirectSends + 1;
+        var handles = new nint[count];
+        var clients = new Socket[count];
+        var slots = new int[count];
+        for (var i = 0; i < count; i++)
         {
             handles[i] = AcceptRaw(out clients[i]);
             slots[i] = _ring.RegisterSocket(handles[i]);
         }
 
-        // One over the direct share, which the first connection's second send is part of
+        var completions = DirectSends + 1;
         _ring.PrepareSendBuffer(slots[0], bufferId, 0, 1, 1);
-        for (var i = 0; i < DirectSends; i++)
+        if (shutdown != null)
         {
-            _ring.PrepareSendBuffer(slots[i], bufferId, 1, 1, 2);
+            _ring.PrepareShutdown(handles[0], (int)shutdown, 2);
+            completions++;
+        }
+
+        for (var i = sendsTwice ? 0 : 1; i < count; i++)
+        {
+            _ring.PrepareSendBuffer(slots[i], bufferId, 1, 1, 3);
         }
 
         Rio.PauseSendWorkers();
-        Assert.True(Task.Run(_ring.Submit).Wait(5000), "the submit waited for a worker");
-        Assert.Equal([1, 2], Receive(clients[0], 2));
-        Assert.Equal(0, Rio.UsedSendWorkers);
+        var submit = Task.Run(_ring.Submit);
+        var finished = submit.Wait(5000);
+        Rio.ResumeSendWorkers();
+        submit.Wait();
 
-        _ring.SubmitAndWait(DirectSends + 1);
-        _ring.AdvanceCompletionQueue(DirectSends + 1);
-        for (var i = 0; i < DirectSends; i++)
+        Assert.True(finished, "the submit waited for a worker");
+        Assert.Equal(0, Rio.UsedSendWorkers);
+        Assert.Equal(sendsTwice ? [1, 2] : new byte[] { 1 }, Receive(clients[0], sendsTwice ? 2 : 1));
+
+        _ring.SubmitAndWait(completions);
+        _ring.AdvanceCompletionQueue(completions);
+        for (var i = 0; i < count; i++)
         {
             _ring.UnregisterSocket(slots[i]);
             _ring.CloseSocket(handles[i]);

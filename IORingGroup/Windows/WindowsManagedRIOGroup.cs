@@ -328,7 +328,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
                 _directSendCost = InitialDirectSendCostUs * (Stopwatch.Frequency / 1_000_000.0);
                 _states = new int[maxConnections];
                 _staged = new bool[maxConnections];
-                _directIn = new int[maxConnections];
                 _receiveRequests = new ReceiveRequest[maxConnections];
                 _stagedSlots = new List<int>(maxConnections);
                 _workerFailures = new ConcurrentQueue<Completion>();
@@ -570,30 +569,15 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         var submitted = 0;
         var toSubmit = _sqTail - _sqHead;
 
-        if (_sendWorkers != null)
-        {
-            PlanSends(toSubmit);
-        }
-
         for (uint i = 0; i < toSubmit; i++)
         {
             var sqe = &_sq[_sqHead & _sqMask];
             ExecuteOp(sqe);
-
-            if (_sendsForWorkers > 0 && sqe->Opcode == (byte)IORingOp.Send)
-            {
-                WorkerSendQueued();
-            }
-
             _sqHead++;
             submitted++;
         }
 
-        if (_sendWorkers != null)
-        {
-            HandStagedToWorkers(atSplit: false);
-            MeasureDirectSends();
-        }
+        SendStaged();
 
         return submitted;
     }
@@ -793,9 +777,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         var retries = 0;
         const int maxRetries = 3;
 
-        var forWorker = _sendsForWorkers > 0 && sqe->Opcode == (byte)IORingOp.Send;
-        var sendFlags = forWorker ? RIO_MSG_DEFER : 0u;
-        var timed = !forWorker && _directSendBudget > 0;
+        var sendFlags = _sendWorkers == null ? 0u : RIO_MSG_DEFER;
 
         if (sqe->Opcode == (byte)IORingOp.Send)
         {
@@ -833,14 +815,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             while (success == 0 && retries < maxRetries)
             {
                 WSASetLastError(0);
-                var start = timed ? Stopwatch.GetTimestamp() : 0;
                 success = _rio.RIOSend(conn->RequestQueue, &buf, 1, sendFlags, (void*)sqe->UserData);
-                if (timed && success != 0)
-                {
-                    _directSendTicks += Stopwatch.GetTimestamp() - start;
-                    _directSends++;
-                }
-
                 if (success == 0)
                 {
                     var err = WSAGetLastError();
@@ -858,13 +833,9 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             }
         }
 
-        if (forWorker)
+        if (_sendWorkers != null && sqe->Opcode == (byte)IORingOp.Send)
         {
-            StageForWorker(connId);
-        }
-        else if (_staged != null && sqe->Opcode == (byte)IORingOp.Send)
-        {
-            _staged[connId] = false; // a send without DEFER starts those before it
+            Stage(connId);
         }
 
         // Operation pending, completion will come from RIO CQ

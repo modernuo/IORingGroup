@@ -63,11 +63,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     private readonly ReceiveRequest[]? _receiveRequests;
     private readonly int[]? _registrations; // counts the sockets a slot has had
 
-    // The last split submit in which a slot had a send among those left to the owning thread
-    private readonly int[]? _directIn;
-    private int _submitNumber;
-
-    // Slots sent to since the last hand-off
+    // Slots sent to in this submit
     private readonly List<int>? _stagedSlots;
 
     // Close is by handle
@@ -86,11 +82,6 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     // In Stopwatch ticks. A budget of 0 leaves every send to the workers.
     private readonly double _directSendBudget;
     private double _directSendCost;
-
-    // Of the submit under way
-    private int _sendsForWorkers;
-    private int _directSends;
-    private long _directSendTicks;
 
     // For tests: the next commit fails
     internal int FailNextCommit;
@@ -202,71 +193,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         }
     }
 
-    // Decides how many of the sends about to be submitted the workers get
-    private void PlanSends(uint count)
-    {
-        if (_directSendBudget <= 0)
-        {
-            _sendsForWorkers = int.MaxValue;
-            return;
-        }
-
-        var sends = 0;
-        for (uint i = 0; i < count; i++)
-        {
-            if (_sq[(_sqHead + i) & _sqMask].Opcode == (byte)IORingOp.Send)
-            {
-                sends++;
-            }
-        }
-
-        var direct = Math.Min(sends, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)));
-        _sendsForWorkers = sends - direct;
-
-        if (_sendsForWorkers == 0)
-        {
-            return;
-        }
-
-        _submitNumber++;
-        for (var i = count; direct > 0; i--)
-        {
-            var sqe = &_sq[(_sqHead + i - 1) & _sqMask];
-            if (sqe->Opcode == (byte)IORingOp.Send)
-            {
-                direct--;
-                if ((uint)sqe->Fd < (uint)_directIn!.Length)
-                {
-                    _directIn[sqe->Fd] = _submitNumber;
-                }
-            }
-        }
-    }
-
-    // Counted whether or not the send succeeded, to keep in step with the plan
-    private void WorkerSendQueued()
-    {
-        if (--_sendsForWorkers == 0)
-        {
-            HandStagedToWorkers(atSplit: true);
-        }
-    }
-
-    private void MeasureDirectSends()
-    {
-        // Too few say little about the cost
-        if (_directSends >= MinDirectSends)
-        {
-            // Limited, since one preempted send can take a thousand times as long
-            var cost = Math.Clamp((double)_directSendTicks / _directSends, 1, _directSendCost * 4);
-            _directSendCost += (cost - _directSendCost) / 16;
-        }
-
-        _directSends = 0;
-        _directSendTicks = 0;
-    }
-
-    private void StageForWorker(int slot)
+    private void Stage(int slot)
     {
         if (!_staged![slot])
         {
@@ -275,26 +202,51 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         }
     }
 
-    // Everything queued per connection goes out in one commit, so a connection counts once however many sends
-    // it has. At the split, those that also send directly stay staged: that send starts the rest.
-    private void HandStagedToWorkers(bool atSplit)
+    // End of a submit, so that none of its operations has to wait for a worker. Everything queued per
+    // connection goes out in one commit, so a connection counts once however many sends it has.
+    private void SendStaged()
     {
-        var staged = 0;
-        foreach (var slot in _stagedSlots!)
-        {
-            staged += IsForWorker(slot, atSplit) ? 1 : 0;
-        }
-
-        if (staged == 0 && (atSplit || _stagedSlots.Count == 0))
+        if (_stagedSlots == null)
         {
             return;
         }
 
+        // Without those committed since, for a close or shutdown
+        var count = 0;
+        for (var i = 0; i < _stagedSlots.Count; i++)
+        {
+            var slot = _stagedSlots[i];
+            if (_staged![slot])
+            {
+                _staged[slot] = false;
+                _stagedSlots[count++] = slot;
+            }
+        }
+
+        var direct = _directSendBudget > 0
+            ? Math.Min(count, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)))
+            : 0;
+
+        if (count > direct)
+        {
+            HandToWorkers(count - direct);
+        }
+
+        if (direct > 0)
+        {
+            SendDirectly(count - direct, direct);
+        }
+
+        _stagedSlots.Clear();
+    }
+
+    private void HandToWorkers(int count)
+    {
         var workers = _sendWorkers!.Length;
         Span<uint> load = stackalloc uint[MaxSendWorkers];
         if (_directSendBudget > 0)
         {
-            var waiting = (uint)staged;
+            var waiting = (uint)count;
             for (var i = 0; i < workers; i++)
             {
                 waiting += load[i] = _sendWorkers[i].Backlog;
@@ -303,21 +255,9 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             workers = (int)Math.Clamp(Math.Ceiling(waiting * _directSendCost / _directSendBudget), 1, workers);
         }
 
-        var kept = 0;
-        for (var i = 0; i < _stagedSlots.Count; i++)
+        for (var i = 0; i < count; i++)
         {
-            var slot = _stagedSlots[i];
-            if (!IsForWorker(slot, atSplit))
-            {
-                if (_staged![slot])
-                {
-                    _stagedSlots[kept++] = slot;
-                }
-
-                continue;
-            }
-
-            _staged![slot] = false;
+            var slot = _stagedSlots![i];
             _states![slot] = WithWorker; // published with the worker's tail
 
             var worker = _directSendBudget > 0 ? LeastLoaded(load[..workers]) : slot % workers;
@@ -325,17 +265,28 @@ public sealed unsafe partial class WindowsManagedRIOGroup
             _sendWorkers[worker].Add(HandoffFor(slot));
         }
 
-        _stagedSlots.RemoveRange(kept, _stagedSlots.Count - kept);
-
         foreach (var worker in _sendWorkers)
         {
             worker.Publish();
         }
     }
 
-    // Not staged any more once committed for a close or shutdown
-    private bool IsForWorker(int slot, bool atSplit) =>
-        _staged![slot] && !(atSplit && _directIn![slot] == _submitNumber);
+    private void SendDirectly(int first, int count)
+    {
+        var start = Stopwatch.GetTimestamp();
+        for (var i = 0; i < count; i++)
+        {
+            Commit(HandoffFor(_stagedSlots![first + i]));
+        }
+
+        // Too few say little about the cost
+        if (count >= MinDirectSends)
+        {
+            // Limited, since one preempted send can take a thousand times as long
+            var cost = Math.Clamp((double)(Stopwatch.GetTimestamp() - start) / count, 1, _directSendCost * 4);
+            _directSendCost += (cost - _directSendCost) / 16;
+        }
+    }
 
     private static int LeastLoaded(ReadOnlySpan<uint> load)
     {
