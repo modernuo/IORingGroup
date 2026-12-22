@@ -33,9 +33,17 @@ public class RingSocketManagerTests : IDisposable
         _events = new RingSocketEvent[64];
 
         // Create a listener for tests
-        _listenerPort = 19000 + Random.Shared.Next(1000);
+        _listenerPort = FreePort();
         _listener = _ring.CreateListener("127.0.0.1", (ushort)_listenerPort, 16);
         Assert.NotEqual(-1, _listener);
+    }
+
+    // The ring's listeners share a port on Windows, so test runs side by side would accept each other's clients
+    private static int FreePort()
+    {
+        using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        return ((IPEndPoint)probe.LocalEndPoint!).Port;
     }
 
     public virtual void Dispose()
