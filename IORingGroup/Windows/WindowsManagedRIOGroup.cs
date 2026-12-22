@@ -328,6 +328,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
                 _directSendCost = InitialDirectSendCostUs * (Stopwatch.Frequency / 1_000_000.0);
                 _states = new int[maxConnections];
                 _staged = new bool[maxConnections];
+                _directIn = new int[maxConnections];
                 _receiveRequests = new ReceiveRequest[maxConnections];
                 _stagedSlots = new List<int>(maxConnections);
                 _workerFailures = new ConcurrentQueue<Completion>();
@@ -590,7 +591,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
 
         if (_sendWorkers != null)
         {
-            HandStagedToWorkers();
+            HandStagedToWorkers(atSplit: false);
             MeasureDirectSends();
         }
 
@@ -615,7 +616,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
             DrainWorkerFailures();
             ProcessPendingPolls();
 
-            // Its sends only complete once the caller has closed the socket
+            // Its sends may only complete once the caller has closed the socket
             if (HasFailedCommit())
             {
                 break;
@@ -860,6 +861,10 @@ public sealed unsafe partial class WindowsManagedRIOGroup : IIORingGroup
         if (forWorker)
         {
             StageForWorker(connId);
+        }
+        else if (_staged != null && sqe->Opcode == (byte)IORingOp.Send)
+        {
+            _staged[connId] = false; // a send without DEFER starts those before it
         }
 
         // Operation pending, completion will come from RIO CQ

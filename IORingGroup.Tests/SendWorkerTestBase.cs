@@ -88,6 +88,15 @@ public abstract class SendWorkerTestBase : RingSocketManagerTests
         return data;
     }
 
+    protected nint AcceptRaw(out Socket client)
+    {
+        client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        client.Connect(IPAddress.Loopback, _listenerPort);
+        var handle = AcceptConnection();
+        Assert.True(handle > 0);
+        return handle;
+    }
+
     [SkippableFact]
     public void Stress_KeepsEveryStreamIntact_ThroughPausesAndAborts()
     {

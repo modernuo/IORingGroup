@@ -63,6 +63,10 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     private readonly ReceiveRequest[]? _receiveRequests;
     private readonly int[]? _registrations; // counts the sockets a slot has had
 
+    // The last split submit in which a slot had a send among those left to the owning thread
+    private readonly int[]? _directIn;
+    private int _submitNumber;
+
     // Slots sent to since the last hand-off
     private readonly List<int>? _stagedSlots;
 
@@ -218,6 +222,25 @@ public sealed unsafe partial class WindowsManagedRIOGroup
 
         var direct = Math.Min(sends, Math.Max(MinDirectSends, (int)(_directSendBudget / _directSendCost)));
         _sendsForWorkers = sends - direct;
+
+        if (_sendsForWorkers == 0)
+        {
+            return;
+        }
+
+        _submitNumber++;
+        for (var i = count; direct > 0; i--)
+        {
+            var sqe = &_sq[(_sqHead + i - 1) & _sqMask];
+            if (sqe->Opcode == (byte)IORingOp.Send)
+            {
+                direct--;
+                if ((uint)sqe->Fd < (uint)_directIn!.Length)
+                {
+                    _directIn[sqe->Fd] = _submitNumber;
+                }
+            }
+        }
     }
 
     // Counted whether or not the send succeeded, to keep in step with the plan
@@ -225,7 +248,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
     {
         if (--_sendsForWorkers == 0)
         {
-            HandStagedToWorkers();
+            HandStagedToWorkers(atSplit: true);
         }
     }
 
@@ -252,78 +275,80 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         }
     }
 
-    // End of a submit: everything queued per connection goes out in one commit
-    private void HandStagedToWorkers()
+    // Everything queued per connection goes out in one commit, so a connection counts once however many sends
+    // it has. At the split, those that also send directly stay staged: that send starts the rest.
+    private void HandStagedToWorkers(bool atSplit)
     {
-        if (_stagedSlots == null || _stagedSlots.Count == 0)
+        var staged = 0;
+        foreach (var slot in _stagedSlots!)
+        {
+            staged += IsForWorker(slot, atSplit) ? 1 : 0;
+        }
+
+        if (staged == 0 && (atSplit || _stagedSlots.Count == 0))
         {
             return;
         }
 
         var workers = _sendWorkers!.Length;
-        var left = 0u;
-        var share = 0u;
+        Span<uint> load = stackalloc uint[MaxSendWorkers];
         if (_directSendBudget > 0)
         {
-            var waiting = (uint)_stagedSlots.Count;
-            foreach (var worker in _sendWorkers)
+            var waiting = (uint)staged;
+            for (var i = 0; i < workers; i++)
             {
-                waiting += worker.Backlog;
+                waiting += load[i] = _sendWorkers[i].Backlog;
             }
 
             workers = (int)Math.Clamp(Math.Ceiling(waiting * _directSendCost / _directSendBudget), 1, workers);
-
-            // Shares include what a worker has yet to finish
-            left = (uint)_stagedSlots.Count;
-            for (var i = 0; i < workers; i++)
-            {
-                left += _sendWorkers[i].Backlog;
-            }
-
-            share = Share(0);
         }
 
-        var next = 0;
-        foreach (var slot in _stagedSlots)
+        var kept = 0;
+        for (var i = 0; i < _stagedSlots.Count; i++)
         {
-            if (!_staged![slot])
+            var slot = _stagedSlots[i];
+            if (!IsForWorker(slot, atSplit))
             {
-                continue; // committed since, for a close or shutdown
+                if (_staged![slot])
+                {
+                    _stagedSlots[kept++] = slot;
+                }
+
+                continue;
             }
 
-            _staged[slot] = false;
+            _staged![slot] = false;
             _states![slot] = WithWorker; // published with the worker's tail
 
-            if (_directSendBudget > 0)
-            {
-                while (next < workers - 1 && _sendWorkers[next].Backlog >= share)
-                {
-                    left -= Math.Min(left, Math.Max(share, _sendWorkers[next].Backlog));
-                    share = Share(++next);
-                }
-            }
-            else
-            {
-                next = slot % workers;
-            }
-
-            _sendWorkers[next].Add(HandoffFor(slot));
+            var worker = _directSendBudget > 0 ? LeastLoaded(load[..workers]) : slot % workers;
+            load[worker]++;
+            _sendWorkers[worker].Add(HandoffFor(slot));
         }
 
-        _stagedSlots.Clear();
+        _stagedSlots.RemoveRange(kept, _stagedSlots.Count - kept);
 
         foreach (var worker in _sendWorkers)
         {
             worker.Publish();
         }
+    }
 
-        return;
+    // Not staged any more once committed for a close or shutdown
+    private bool IsForWorker(int slot, bool atSplit) =>
+        _staged![slot] && !(atSplit && _directIn![slot] == _submitNumber);
 
-        uint Share(int worker)
+    private static int LeastLoaded(ReadOnlySpan<uint> load)
+    {
+        var least = 0;
+        for (var i = 1; i < load.Length; i++)
         {
-            var sharing = (uint)(workers - worker);
-            return (left + sharing - 1) / sharing;
+            if (load[i] < load[least])
+            {
+                least = i;
+            }
         }
+
+        return least;
     }
 
     private Handoff HandoffFor(int slot) => new()
@@ -443,7 +468,7 @@ public sealed unsafe partial class WindowsManagedRIOGroup
         if (Volatile.Read(ref FailNextCommit) != 0 && Interlocked.Exchange(ref FailNextCommit, 0) != 0 ||
             _rio.RIOSend(handoff.RequestQueue, null, 0, RIO_MSG_COMMIT_ONLY, null) == 0)
         {
-            // The queued sends may never start: a later send would, but the owner closes the socket instead
+            // The queued sends may never start, unless the owner sends again instead of closing the socket
             _failedCommits!.Enqueue(handoff);
             Wake();
         }

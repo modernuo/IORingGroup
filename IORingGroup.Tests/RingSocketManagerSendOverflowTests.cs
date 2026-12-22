@@ -84,4 +84,46 @@ public class RingSocketManagerSendOverflowTests : SendWorkerTestBase
 
         ProcessUntilAllDisconnected();
     }
+
+    [SkippableFact]
+    public void ConnectionWithSendsOnBothSidesOfTheSplit_DoesNotWaitForAWorker()
+    {
+        RequireWorkers(_ring);
+        using var buffer = IORingBuffer.Create(64 * 1024);
+        buffer.GetWriteSpan()[0] = 1;
+        buffer.GetWriteSpan()[1] = 2;
+        var bufferId = _ring.RegisterBuffer(buffer);
+
+        var handles = new nint[DirectSends];
+        var clients = new Socket[DirectSends];
+        var slots = new int[DirectSends];
+        for (var i = 0; i < DirectSends; i++)
+        {
+            handles[i] = AcceptRaw(out clients[i]);
+            slots[i] = _ring.RegisterSocket(handles[i]);
+        }
+
+        // One over the direct share, which the first connection's second send is part of
+        _ring.PrepareSendBuffer(slots[0], bufferId, 0, 1, 1);
+        for (var i = 0; i < DirectSends; i++)
+        {
+            _ring.PrepareSendBuffer(slots[i], bufferId, 1, 1, 2);
+        }
+
+        Rio.PauseSendWorkers();
+        Assert.True(Task.Run(_ring.Submit).Wait(5000), "the submit waited for a worker");
+        Assert.Equal([1, 2], Receive(clients[0], 2));
+        Assert.Equal(0, Rio.UsedSendWorkers);
+
+        _ring.SubmitAndWait(DirectSends + 1);
+        _ring.AdvanceCompletionQueue(DirectSends + 1);
+        for (var i = 0; i < DirectSends; i++)
+        {
+            _ring.UnregisterSocket(slots[i]);
+            _ring.CloseSocket(handles[i]);
+            clients[i].Close();
+        }
+
+        _ring.UnregisterBuffer(bufferId);
+    }
 }
