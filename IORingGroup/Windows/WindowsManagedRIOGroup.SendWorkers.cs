@@ -23,8 +23,8 @@ namespace System.Network.Windows;
 /// Windows may start a deferred send early, so an uncommitted send can already have arrived.
 /// With a direct send budget the workers only get what the owning thread has no time for: the front of the
 /// queue, so they start on it while the owning thread sends the rest. Only as many workers get a share as it
-/// takes for each to stay within about the same budget; the others stay asleep. Any worker may take any connection, since
-/// it is back with the owning thread before its next send.
+/// takes for each to stay within about the same budget; the others stay asleep. Any worker may take any
+/// connection, since it is back with the owning thread before its next send.
 /// Without workers none of this is allocated.
 /// </remarks>
 public sealed unsafe partial class WindowsManagedRIOGroup
